@@ -139,6 +139,43 @@ def test_anchor_relative_probe_exact_orthogonal_rotation_invariance():
         assert abs(orig_scores[sp.name]["prob"] - rot_scores[sp.name]["prob"]) < 1e-3
 
 
+def test_anchor_relative_mean_pooling_exact_offline_parity():
+    """pooling='mean' must match offline cos(mean(h_t), anchor) bit-for-bit and remain rotation invariant."""
+    torch.manual_seed(77)
+    L, A, d, N = 3, 12, 32, 4
+    specs = [ProbeSpec(name=f"mrel_{i}", kind="anchor_relative", pooling="mean") for i in range(N)]
+    anchors = torch.randn(L, A, d)
+    rel_W = torch.randn(L * A, N) * 0.25
+    rel_b = torch.randn(N) * 0.1
+    bank = AnchorRelativeProbeBank(specs, anchors, rel_W, rel_b, device="cpu", compute_dtype=torch.float32)
+
+    h_dec = torch.randn(20, L, d)
+    for t in range(20):
+        bank.update_decode([10], h_dec[t : t + 1])
+    live = bank.read_scores(10, release=True)
+
+    # Exact offline cos(mean_t(h_t), anchor)
+    h_mean = torch.nn.functional.normalize(h_dec.mean(dim=0), dim=-1)  # [L, d]
+    a_norm = torch.nn.functional.normalize(anchors, dim=-1)            # [L, A, d]
+    rel_off = torch.einsum("ld,lad->la", h_mean, a_norm).reshape(1, L * A)
+    raw_off = (rel_off @ rel_W).squeeze(0) + rel_b
+    for i, sp in enumerate(specs):
+        assert abs(live[sp.name]["raw"] - float(raw_off[i].item())) < 1e-3
+
+    # Verify exact orthogonal rotation invariance for mean pooling too
+    rot_a, rot_h = torch.empty_like(anchors), torch.empty_like(h_dec)
+    for l in range(L):
+        Q, _ = torch.linalg.qr(torch.randn(d, d))
+        rot_a[l] = anchors[l] @ Q
+        rot_h[:, l, :] = h_dec[:, l, :] @ Q
+    bank.refresh_anchors(rot_a)
+    for t in range(20):
+        bank.update_decode([11], rot_h[t : t + 1])
+    rot_live = bank.read_scores(11, release=True)
+    for sp in specs:
+        assert abs(live[sp.name]["raw"] - rot_live[sp.name]["raw"]) < 1e-3
+
+
 def test_multi_probe_bank_checkpoint_roundtrip_and_streaming_snapshots():
     """Verify MultiProbeBank combines all 3 probe families, roundtrips via checkpoint, and emits live snapshots."""
     torch.manual_seed(42)

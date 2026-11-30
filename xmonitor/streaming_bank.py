@@ -469,6 +469,13 @@ class AnchorRelativeProbeBank:
             device=self.device,
             compute_dtype=torch.float32,
         )
+        # For `pooling="mean"`, exact offline parity requires cos(mean_t(h_t), anchor) rather than
+        # mean_t(cos(h_t, anchor)) (the latter is systematically shrunk by per-token directional variance).
+        # Maintaining a running sum [L, d] per active slot takes only ~50 KB and zero decode GEMMs.
+        self._has_mean_specs = any(s.pooling == "mean" for s in self.specs)
+        self._has_tok_specs = any(s.pooling != "mean" for s in self.specs)
+        self._d_hsum: dict[int, torch.Tensor] = {}
+        self._p_hsum: dict[int, torch.Tensor] = {}
 
     def refresh_anchors(self, new_anchor_embeddings: torch.Tensor) -> None:
         """Re-bind the exact same relative probes to a new SFT/RL checkpoint's anchor states."""
@@ -483,23 +490,92 @@ class AnchorRelativeProbeBank:
 
     @torch.inference_mode()
     def update_prefill(self, slot_ids: list[int], seq_lens: list[int], stacked: torch.Tensor) -> None:
-        rel = self._to_relative_coords(stacked)
-        self._inner.update_prefill(slot_ids, seq_lens, rel)
+        if self._has_tok_specs:
+            rel = self._to_relative_coords(stacked)
+            self._inner.update_prefill(slot_ids, seq_lens, rel)
+        if self._has_mean_specs:
+            h_f = stacked.to(device=self.device, dtype=torch.float32)
+            offset = 0
+            T_tot = int(h_f.shape[0])
+            for sid, sl in zip(slot_ids, seq_lens):
+                sl = int(sl)
+                if sl <= 0 or offset + sl > T_tot:
+                    break
+                key = int(sid)
+                s_vec = h_f[offset : offset + sl].sum(dim=0)  # [L, d]
+                prev = self._p_hsum.get(key)
+                self._p_hsum[key] = s_vec if prev is None else (prev + s_vec)
+                offset += sl
 
     @torch.inference_mode()
     def update_decode(self, slot_ids: list[int], stacked: torch.Tensor) -> None:
         n_use = min(len(slot_ids), int(stacked.shape[0]))
         if n_use <= 0:
             return
-        rel = self._to_relative_coords(stacked[:n_use])
-        self._inner.update_decode(slot_ids[:n_use], rel)
+        if self._has_tok_specs:
+            rel = self._to_relative_coords(stacked[:n_use])
+            self._inner.update_decode(slot_ids[:n_use], rel)
+        if self._has_mean_specs:
+            h_f = stacked[:n_use].to(device=self.device, dtype=torch.float32)
+            for i in range(n_use):
+                key = int(slot_ids[i])
+                prev = self._d_hsum.get(key)
+                self._d_hsum[key] = h_f[i].clone() if prev is None else (prev + h_f[i])
+
+    def _score_hsum(self, h_sum: torch.Tensor | None) -> tuple[list[float], list[float]] | tuple[None, None]:
+        if h_sum is None:
+            return None, None
+        # cos(mean(h), anchor) == cos(sum(h), anchor) since norm cancels 1/T!
+        rel = self._to_relative_coords(h_sum.unsqueeze(0)).reshape(1, -1)  # [1, L*A]
+        raw = (torch.matmul(rel, self.rel_W).squeeze(0) + self.rel_b).float()
+        probs = torch.sigmoid((self._inner.platt_a * raw + self._inner.platt_b).clamp(-40.0, 40.0))
+        return probs.cpu().tolist(), raw.cpu().tolist()
 
     @torch.inference_mode()
     def read_scores(self, slot_id: int, release: bool = False) -> dict[str, dict[str, Any]]:
-        return self._inner.read_scores(slot_id, release=release)
+        key = int(slot_id)
+        out = self._inner.read_scores(key, release=release) if self._has_tok_specs else {}
+        if self._has_mean_specs:
+            d_sum = self._d_hsum.pop(key, None) if release else self._d_hsum.get(key)
+            p_sum = self._p_hsum.pop(key, None) if release else self._p_hsum.get(key)
+            if d_sum is not None or p_sum is not None:
+                probs_a, raw_a = self._score_hsum(d_sum)
+                probs_p, raw_p = self._score_hsum(p_sum)
+                for i, spec in enumerate(self.specs):
+                    if spec.pooling != "mean":
+                        continue
+                    if spec.scope == "prompt":
+                        p = probs_p[i] if probs_p is not None else None
+                        r = raw_p[i] if raw_p is not None else None
+                    elif spec.scope == "combined":
+                        pa = probs_a[i] if probs_a is not None else None
+                        pp = probs_p[i] if probs_p is not None else None
+                        if pa is not None and pp is not None:
+                            p = max(pa, pp)
+                            r = max(raw_a[i], raw_p[i])
+                        else:
+                            p = pa if pa is not None else pp
+                            r = raw_a[i] if raw_a is not None else (raw_p[i] if raw_p is not None else None)
+                    else:
+                        p = probs_a[i] if probs_a is not None else None
+                        r = raw_a[i] if raw_a is not None else None
+                    out[spec.name] = {
+                        "prob": round(float(p), 4) if p is not None else None,
+                        "raw": round(float(r), 4) if r is not None else None,
+                        "alert": bool(p is not None and p >= spec.tau_alert),
+                        "warn": bool(p is not None and p >= spec.tau_warn),
+                        "category": spec.category,
+                        "kind": spec.kind,
+                        "pooling": spec.pooling,
+                        "scope": spec.scope,
+                    }
+        return out
 
     def release(self, slot_id: int) -> None:
-        self._inner.release(slot_id)
+        key = int(slot_id)
+        self._inner.release(key)
+        self._d_hsum.pop(key, None)
+        self._p_hsum.pop(key, None)
 
 
 # ==============================================================================
