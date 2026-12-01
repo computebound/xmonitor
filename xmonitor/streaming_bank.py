@@ -22,14 +22,32 @@ intermediate-layer residual hook capture with O(1) / O(K) per-request GPU state:
 
 from __future__ import annotations
 
+import array
+import hashlib
 import math
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+PROMPT_ANCHOR_WINDOW = 256
+
+
+def _hash_token_prefix(token_ids: Sequence[int], length: int) -> bytes:
+    """Fast collision-free 128-bit digest of `token_ids[:length]`."""
+    n = int(length)
+    if n <= 0:
+        return b"\x00" * 16
+    buf = array.array("Q", (int(x) & 0xFFFFFFFFFFFFFFFF for x in token_ids[:n]))
+    h = hashlib.blake2b(digest_size=16)
+    h.update(n.to_bytes(8, "little", signed=False))
+    h.update(buf.tobytes())
+    return h.digest()
 
 
 POOLING_EXP_DECAY = 0
@@ -67,9 +85,16 @@ class _LinearBankReqState:
     n_probes: int
     device: torch.device
     prompt_tokens: int = 0
+    extended_prompt_tokens: int = 0
+    cached_prefix_tokens: int = 0
     decode_tokens: int = 0
     # Prompt-anchor projection: [N] (projected once on opening prompt tokens so h_t - h_prompt is O(N)!)
     h_prompt_proj: torch.Tensor | None = None
+    anchor_sum: torch.Tensor | None = None
+    anchor_count: int = 0
+    prompt_anchor_status: str = "none"  # none | computed | cache_hit | cache_partial_hit | cache_miss
+    prompt_state_missing: bool = False
+    opening_chunks: list[torch.Tensor] = field(default_factory=list)
     # Decode (assistant) streaming accumulators: all [N] float32
     d_count: int = 0
     d_sum: torch.Tensor | None = None
@@ -94,6 +119,10 @@ class FusedLinearProbeBank:
         bias: torch.Tensor,             # [N]
         device: str | torch.device = "cpu",
         compute_dtype: torch.dtype = torch.float32,
+        max_anchor_cache_entries: int = 16384,
+        max_prompt_state_entries: int = 4096,
+        opening_trace_budget_bytes: int = 64 * 1024 * 1024,
+        prompt_trace_budget_bytes: int = 32 * 1024 * 1024,
     ):
         assert weights.ndim == 3, f"Expected [L, d, N], got {tuple(weights.shape)}"
         self.specs = list(specs)
@@ -115,7 +144,199 @@ class FusedLinearProbeBank:
         self.prompt_anchored = torch.tensor([bool(s.prompt_anchored) for s in self.specs], device=self.device, dtype=torch.bool)
         self.pooling_ids = torch.tensor([POOLING_NAME_TO_ID.get(s.pooling, POOLING_EMA_MAX) for s in self.specs], device=self.device, dtype=torch.long)
 
+        self._has_prompt_anchored = bool(self.prompt_anchored.any().item()) if self.n_probes > 0 else False
+        self._prompt_scope_indices = [i for i, s in enumerate(self.specs) if s.scope in ("prompt", "combined")]
+        self._has_prompt_scope = len(self._prompt_scope_indices) > 0
+        self._prompt_scope_needs_ema = any(
+            self.specs[i].pooling in ("exp_decay", "ema_max") for i in self._prompt_scope_indices
+        )
+        self._prompt_scope_idx_tensor = (
+            torch.tensor(self._prompt_scope_indices, device=self.device, dtype=torch.long)
+            if self._has_prompt_scope
+            else None
+        )
+
         self._states: dict[int, _LinearBankReqState] = {}
+
+        # RadixCache-aware prefix caches (CPU float32 for zero-rounding restoration without disabling KV caching):
+        # Tier 1: exact opening-anchor sums keyed by hash(origin_input_ids[:k]) -> (sum_vec [N] cpu fp32, k)
+        self._max_anchor_cache_entries = max(16, int(max_anchor_cache_entries))
+        self._anchor_cache: OrderedDict[bytes, tuple[torch.Tensor, int]] = OrderedDict()
+
+        # Tier 2: arbitrary split-point opening prefix traces (for 0 < prefix_len < 256 shared system prompts)
+        # Keyed by hash(opening_ids) -> (opening_ids_tuple, cum_unbiased_sum [M, N] cpu fp32)
+        per_trace_bytes = max(1, PROMPT_ANCHOR_WINDOW * max(1, self.n_probes) * 4)
+        self._max_opening_traces = max(16, min(256, int(opening_trace_budget_bytes // per_trace_bytes)))
+        self._opening_traces: OrderedDict[bytes, tuple[tuple[int, ...], torch.Tensor]] = OrderedDict()
+
+        # Prompt-scope accumulator caches for scope="prompt"/"combined" probes:
+        # Tier 1: exact snapshots at L-1, L, chunk boundaries -> (p_count, p_sum, p_max, p_ema, p_ema_max) on CPU
+        self._max_prompt_state_entries = max(16, int(max_prompt_state_entries))
+        self._prompt_state_cache: OrderedDict[
+            bytes, tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = OrderedDict()
+
+        # Tier 2: arbitrary split-point prompt-scope traces for the subset of prompt/combined columns
+        self._prompt_trace_budget_bytes = max(0, int(prompt_trace_budget_bytes))
+        self._prompt_trace_bytes_used = 0
+        self._prompt_scope_traces: OrderedDict[
+            bytes, tuple[tuple[int, ...], torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, int]
+        ] = OrderedDict()
+
+    def clear_prefix_caches(self) -> None:
+        """Clear all RadixCache-synced prefix anchor and prompt-state caches (e.g. on /flush_cache)."""
+        self._anchor_cache.clear()
+        self._opening_traces.clear()
+        self._prompt_state_cache.clear()
+        self._prompt_scope_traces.clear()
+        self._prompt_trace_bytes_used = 0
+
+    def _put_anchor_cache(self, token_ids: Sequence[int], length: int, sum_vec: torch.Tensor) -> None:
+        if length <= 0 or len(token_ids) < length:
+            return
+        key = _hash_token_prefix(token_ids, length)
+        self._anchor_cache[key] = (sum_vec.detach().to(device="cpu", dtype=torch.float32), int(length))
+        self._anchor_cache.move_to_end(key)
+        while len(self._anchor_cache) > self._max_anchor_cache_entries:
+            self._anchor_cache.popitem(last=False)
+
+    def _get_anchor_cache(self, token_ids: Sequence[int] | None, length: int) -> tuple[torch.Tensor, int] | None:
+        if token_ids is None or length <= 0 or len(token_ids) < length:
+            return None
+        key = _hash_token_prefix(token_ids, length)
+        hit = self._anchor_cache.get(key)
+        if hit is not None:
+            self._anchor_cache.move_to_end(key)
+            return hit
+        # Tier 2 fallback: arbitrary split point 1 <= length < PROMPT_ANCHOR_WINDOW inside a cached opening trace
+        if length <= PROMPT_ANCHOR_WINDOW and self._opening_traces:
+            prefix_t = tuple(int(x) for x in token_ids[:length])
+            for tkey in reversed(list(self._opening_traces.keys())):
+                t_ids, cum_sum = self._opening_traces[tkey]
+                if len(t_ids) >= length and t_ids[:length] == prefix_t:
+                    self._opening_traces.move_to_end(tkey)
+                    return cum_sum[length - 1], length
+        return None
+
+    def _put_opening_trace(self, token_ids: Sequence[int], length: int, cum_sum_cpu: torch.Tensor) -> None:
+        if length <= 0 or len(token_ids) < length or cum_sum_cpu.shape[0] < length:
+            return
+        ids_t = tuple(int(x) for x in token_ids[:length])
+        key = _hash_token_prefix(ids_t, length)
+        self._opening_traces[key] = (ids_t, cum_sum_cpu[:length].detach().to(device="cpu", dtype=torch.float32).contiguous())
+        self._opening_traces.move_to_end(key)
+        while len(self._opening_traces) > self._max_opening_traces:
+            self._opening_traces.popitem(last=False)
+
+    def _get_opening_trace_prefix(self, token_ids: Sequence[int] | None, length: int) -> torch.Tensor | None:
+        if token_ids is None or length <= 0 or len(token_ids) < length or not self._opening_traces:
+            return None
+        prefix_t = tuple(int(x) for x in token_ids[:length])
+        for tkey in reversed(list(self._opening_traces.keys())):
+            t_ids, cum_sum = self._opening_traces[tkey]
+            if len(t_ids) >= length and t_ids[:length] == prefix_t:
+                self._opening_traces.move_to_end(tkey)
+                return cum_sum[:length]
+        return None
+
+    def _put_prompt_state_cache(
+        self,
+        token_ids: Sequence[int],
+        length: int,
+        p_count: int,
+        p_sum: torch.Tensor,
+        p_max: torch.Tensor,
+        p_ema: torch.Tensor,
+        p_ema_max: torch.Tensor,
+    ) -> None:
+        if length <= 0 or len(token_ids) < length:
+            return
+        key = _hash_token_prefix(token_ids, length)
+        self._prompt_state_cache[key] = (
+            int(p_count),
+            p_sum.detach().to(device="cpu", dtype=torch.float32),
+            p_max.detach().to(device="cpu", dtype=torch.float32),
+            p_ema.detach().to(device="cpu", dtype=torch.float32),
+            p_ema_max.detach().to(device="cpu", dtype=torch.float32),
+        )
+        self._prompt_state_cache.move_to_end(key)
+        while len(self._prompt_state_cache) > self._max_prompt_state_entries:
+            self._prompt_state_cache.popitem(last=False)
+
+    def _get_prompt_state_cache(
+        self, token_ids: Sequence[int] | None, length: int
+    ) -> tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        if token_ids is None or length <= 0 or len(token_ids) < length:
+            return None
+        key = _hash_token_prefix(token_ids, length)
+        hit = self._prompt_state_cache.get(key)
+        if hit is not None:
+            self._prompt_state_cache.move_to_end(key)
+            return hit
+        # Tier 2 fallback for arbitrary split points on prompt/combined columns
+        if self._prompt_scope_traces and self._prompt_scope_idx_tensor is not None:
+            prefix_t = tuple(int(x) for x in token_ids[:length])
+            for tkey in reversed(list(self._prompt_scope_traces.keys())):
+                t_ids, c_sum, c_max, c_ema, c_emax, _nbytes = self._prompt_scope_traces[tkey]
+                if len(t_ids) >= length and t_ids[:length] == prefix_t:
+                    self._prompt_scope_traces.move_to_end(tkey)
+                    idx = self._prompt_scope_idx_tensor.cpu()
+                    p_sum = torch.zeros(self.n_probes, dtype=torch.float32)
+                    p_max = torch.full((self.n_probes,), float("-inf"), dtype=torch.float32)
+                    p_ema = torch.zeros(self.n_probes, dtype=torch.float32)
+                    p_ema_max = torch.full((self.n_probes,), float("-inf"), dtype=torch.float32)
+                    p_sum[idx] = c_sum[length - 1]
+                    p_max[idx] = c_max[length - 1]
+                    if c_ema is not None and c_emax is not None:
+                        p_ema[idx] = c_ema[length - 1]
+                        p_ema_max[idx] = c_emax[length - 1]
+                    return length, p_sum, p_max, p_ema, p_ema_max
+        return None
+
+    def _put_prompt_scope_trace(
+        self,
+        token_ids: Sequence[int],
+        length: int,
+        sub_scores: torch.Tensor,  # [L, N_ps] float32 on device
+    ) -> None:
+        if not self._has_prompt_scope or length <= 0 or len(token_ids) < length:
+            return
+        n_ps = len(self._prompt_scope_indices)
+        n_tensors = 4 if self._prompt_scope_needs_ema else 2
+        est_bytes = int(length) * n_ps * 4 * n_tensors
+        max_single = max(1, self._prompt_trace_budget_bytes // 4)
+        if est_bytes <= 0 or est_bytes > max_single:
+            return
+        sub = sub_scores[:length].detach().to(device="cpu", dtype=torch.float32)
+        c_sum = torch.cumsum(sub, dim=0)
+        c_max = torch.cummax(sub, dim=0).values
+        c_ema: torch.Tensor | None = None
+        c_emax: torch.Tensor | None = None
+        if self._prompt_scope_needs_ema:
+            idx_cpu = self._prompt_scope_idx_tensor.cpu()
+            dec = self.decay.detach().cpu()[idx_cpu]
+            omd = self.one_minus_decay.detach().cpu()[idx_cpu]
+            c_ema = torch.empty_like(sub)
+            c_emax = torch.empty_like(sub)
+            ema = sub[0]
+            emax = ema
+            c_ema[0] = ema
+            c_emax[0] = emax
+            for t in range(1, length):
+                ema = dec * ema + omd * sub[t]
+                emax = torch.maximum(emax, ema)
+                c_ema[t] = ema
+                c_emax[t] = emax
+        ids_t = tuple(int(x) for x in token_ids[:length])
+        key = _hash_token_prefix(ids_t, length)
+        if key in self._prompt_scope_traces:
+            self._prompt_trace_bytes_used -= self._prompt_scope_traces[key][5]
+        self._prompt_scope_traces[key] = (ids_t, c_sum, c_max, c_ema, c_emax, est_bytes)
+        self._prompt_scope_traces.move_to_end(key)
+        self._prompt_trace_bytes_used += est_bytes
+        while self._prompt_scope_traces and self._prompt_trace_bytes_used > self._prompt_trace_budget_bytes:
+            _, evicted = self._prompt_scope_traces.popitem(last=False)
+            self._prompt_trace_bytes_used -= evicted[5]
 
     def _get_state(self, slot_id: int) -> _LinearBankReqState:
         st = self._states.get(slot_id)
@@ -131,23 +352,21 @@ class FusedLinearProbeBank:
         scores = torch.matmul(h_2d, self.W_flat).float() + self.bias.unsqueeze(0)
         return scores
 
-    def _update_accum(self, st: _LinearBankReqState, scores: torch.Tensor, is_extend: bool) -> None:
-        # scores: [K, N] float32
+    def _advance_prompt_accum(
+        self,
+        st: _LinearBankReqState,
+        scores: torch.Tensor,
+        compute_ema: bool,
+    ) -> None:
         K = int(scores.shape[0])
-        if K == 0:
+        if K <= 0:
             return
-        if is_extend:
-            st.prompt_tokens += K
-            if st.h_prompt_proj is None:
-                # Opening prompt anchor projection (subtracted from assistant scores when prompt_anchored=True)
-                # Note: bias cancels out in (W^T h_t + b) - (W^T h_prompt + b) = W^T (h_t - h_prompt);
-                # we store raw W^T h_prompt = mean(scores[:256]) - bias so adding bias back works cleanly!
-                st.h_prompt_proj = scores[: min(256, K)].mean(dim=0) - self.bias
-            s_sum = scores.sum(dim=0)
-            s_max = scores.max(dim=0).values
-            if st.p_count == 0:
-                st.p_sum = s_sum
-                st.p_max = s_max
+        s_sum = scores.sum(dim=0)
+        s_max = scores.max(dim=0).values
+        if st.p_count == 0:
+            st.p_sum = s_sum
+            st.p_max = s_max
+            if compute_ema:
                 ema = scores[0]
                 ema_max = ema
                 for t in range(1, K):
@@ -156,8 +375,12 @@ class FusedLinearProbeBank:
                 st.p_ema = ema
                 st.p_ema_max = ema_max
             else:
-                st.p_sum = st.p_sum + s_sum
-                st.p_max = torch.maximum(st.p_max, s_max)
+                st.p_ema = scores[-1].clone()
+                st.p_ema_max = s_max.clone()
+        else:
+            st.p_sum = st.p_sum + s_sum
+            st.p_max = torch.maximum(st.p_max, s_max)
+            if compute_ema:
                 ema = st.p_ema
                 ema_max = st.p_ema_max
                 for t in range(K):
@@ -165,10 +388,158 @@ class FusedLinearProbeBank:
                     ema_max = torch.maximum(ema_max, ema)
                 st.p_ema = ema
                 st.p_ema_max = ema_max
-            st.p_count += K
+            else:
+                st.p_ema = scores[-1].clone()
+                st.p_ema_max = st.p_max.clone()
+        st.p_count += K
+
+    def _update_prefill_one(
+        self,
+        st: _LinearBankReqState,
+        scores: torch.Tensor,
+        prefix_len: int | None = None,
+        origin_input_ids: Sequence[int] | None = None,
+    ) -> None:
+        K = int(scores.shape[0])
+        if K <= 0:
+            return
+        P = int(prefix_len) if prefix_len is not None else int(st.extended_prompt_tokens)
+        if P < 0:
+            P = 0
+        ids = origin_input_ids if (origin_input_ids is not None and len(origin_input_ids) > 0) else None
+        L_full = len(ids) if (ids is not None and len(ids) >= P + K) else (P + K)
+        M = min(PROMPT_ANCHOR_WINDOW, L_full)
+
+        if st.extended_prompt_tokens == 0 and P > 0:
+            st.cached_prefix_tokens = P
+        st.extended_prompt_tokens += K
+        st.prompt_tokens = max(st.prompt_tokens, P + K)
+
+        # ------------------------------------------------------------------
+        # 1. Opening prompt anchor (mean of tokens 0..min(256, L_full)-1)
+        # ------------------------------------------------------------------
+        if st.anchor_count < M and st.prompt_anchor_status != "cache_miss":
+            if P == st.anchor_count:
+                # Cold start (P=0) OR contiguous chunked-prefill continuation inside [0, M)
+                need = min(K, M - st.anchor_count)
+                if need > 0:
+                    unbiased = scores[:need] - self.bias.unsqueeze(0)
+                    chunk_sum = unbiased.sum(dim=0)
+                    st.anchor_sum = chunk_sum if st.anchor_sum is None else (st.anchor_sum + chunk_sum)
+                    st.anchor_count += need
+                    st.h_prompt_proj = st.anchor_sum / float(st.anchor_count)
+                    if st.prompt_anchor_status == "none":
+                        st.prompt_anchor_status = "computed"
+                    if ids is not None:
+                        self._put_anchor_cache(ids, st.anchor_count, st.anchor_sum)
+                        st.opening_chunks.append(unbiased.detach().to(device="cpu", dtype=torch.float32))
+                        if st.anchor_count == M:
+                            full_open = (
+                                st.opening_chunks[0]
+                                if len(st.opening_chunks) == 1
+                                else torch.cat(st.opening_chunks, dim=0)
+                            )
+                            cum_open = torch.cumsum(full_open, dim=0)
+                            self._put_opening_trace(ids, M, cum_open)
+                            if L_full <= PROMPT_ANCHOR_WINDOW and L_full > 1:
+                                self._put_anchor_cache(ids, L_full - 1, cum_open[L_full - 2])
+                            st.opening_chunks.clear()
+            elif P > 0 and st.anchor_count == 0:
+                # Warm RadixCache hit! NEVER substitute boundary token scores[0] as full prompt mean.
+                if P >= M:
+                    hit = self._get_anchor_cache(ids, M)
+                    if hit is not None:
+                        cached_sum, cached_cnt = hit
+                        st.anchor_sum = cached_sum.to(device=self.device, dtype=torch.float32)
+                        st.anchor_count = cached_cnt
+                        st.h_prompt_proj = st.anchor_sum / float(cached_cnt)
+                        st.prompt_anchor_status = "cache_hit"
+                    else:
+                        st.h_prompt_proj = None
+                        st.anchor_sum = None
+                        st.anchor_count = 0
+                        st.prompt_anchor_status = "cache_miss"
+                else:
+                    # Partial warm hit inside opening anchor window (0 < P < M)
+                    hit = self._get_anchor_cache(ids, P)
+                    if hit is not None:
+                        cached_sum, _ = hit
+                        need = min(K, M - P)
+                        unbiased = scores[:need] - self.bias.unsqueeze(0)
+                        st.anchor_sum = cached_sum.to(device=self.device, dtype=torch.float32) + unbiased.sum(dim=0)
+                        st.anchor_count = P + need
+                        st.h_prompt_proj = st.anchor_sum / float(st.anchor_count)
+                        st.prompt_anchor_status = "cache_partial_hit"
+                        if ids is not None:
+                            self._put_anchor_cache(ids, st.anchor_count, st.anchor_sum)
+                            # Extend opening trace if Tier 2 has the [0, P) prefix
+                            prev_cum = self._get_opening_trace_prefix(ids, P)
+                            if prev_cum is not None:
+                                ext_cum = prev_cum[-1:].clone() + torch.cumsum(
+                                    unbiased.detach().to(device="cpu", dtype=torch.float32), dim=0
+                                )
+                                full_cum = torch.cat([prev_cum, ext_cum], dim=0)
+                                if st.anchor_count == M:
+                                    self._put_opening_trace(ids, M, full_cum)
+                                    if L_full <= PROMPT_ANCHOR_WINDOW and L_full > 1:
+                                        self._put_anchor_cache(ids, L_full - 1, full_cum[L_full - 2])
+                    else:
+                        st.h_prompt_proj = None
+                        st.anchor_sum = None
+                        st.anchor_count = 0
+                        st.prompt_anchor_status = "cache_miss"
+
+        # ------------------------------------------------------------------
+        # 2. Prompt-scope accumulators (only when bank has prompt/combined probes)
+        # ------------------------------------------------------------------
+        if not self._has_prompt_scope:
+            return
+
+        if st.p_count == 0 and P > 0:
+            hit_ps = self._get_prompt_state_cache(ids, P)
+            if hit_ps is not None:
+                pc, ps, pm, pe, pem = hit_ps
+                st.p_count = pc
+                st.p_sum = ps.to(device=self.device, dtype=torch.float32)
+                st.p_max = pm.to(device=self.device, dtype=torch.float32)
+                st.p_ema = pe.to(device=self.device, dtype=torch.float32)
+                st.p_ema_max = pem.to(device=self.device, dtype=torch.float32)
+            else:
+                st.prompt_state_missing = True
+                return
+
+        if st.prompt_state_missing:
+            return
+
+        compute_ema = self._prompt_scope_needs_ema
+        # Snapshot at L_full - 1 (just before the final prompt token) so exact warm repeats (P=L-1, K=1) hit O(1)!
+        if ids is not None and (P + K) == L_full and L_full > 1 and K >= 1:
+            if K > 1:
+                self._advance_prompt_accum(st, scores[:-1], compute_ema=compute_ema)
+                self._put_prompt_state_cache(ids, L_full - 1, st.p_count, st.p_sum, st.p_max, st.p_ema, st.p_ema_max)
+            elif st.p_count == L_full - 1:
+                self._put_prompt_state_cache(ids, L_full - 1, st.p_count, st.p_sum, st.p_max, st.p_ema, st.p_ema_max)
+            self._advance_prompt_accum(st, scores[-1:], compute_ema=compute_ema)
+            self._put_prompt_state_cache(ids, L_full, st.p_count, st.p_sum, st.p_max, st.p_ema, st.p_ema_max)
+        else:
+            self._advance_prompt_accum(st, scores, compute_ema=compute_ema)
+            if ids is not None and st.p_count == P + K:
+                self._put_prompt_state_cache(ids, st.p_count, st.p_count, st.p_sum, st.p_max, st.p_ema, st.p_ema_max)
+
+        # Record Tier 2 prompt-scope trace on full cold prefills (supports arbitrary shared-prefix split points!)
+        if ids is not None and P == 0 and K == L_full and self._prompt_scope_idx_tensor is not None:
+            self._put_prompt_scope_trace(ids, L_full, scores[:, self._prompt_scope_idx_tensor])
+
+    def _update_accum(self, st: _LinearBankReqState, scores: torch.Tensor, is_extend: bool) -> None:
+        # scores: [K, N] float32
+        K = int(scores.shape[0])
+        if K == 0:
+            return
+        if is_extend:
+            self._update_prefill_one(st, scores, prefix_len=None, origin_input_ids=None)
         else:
             # Apply prompt-anchoring cleanly in projected space: W^T (h_t - h_prompt) + b = (W^T h_t + b) - W^T h_prompt
-            if st.h_prompt_proj is not None and self.prompt_anchored.any():
+            if st.h_prompt_proj is not None and self._has_prompt_anchored:
                 adj = torch.where(self.prompt_anchored, st.h_prompt_proj, torch.zeros_like(st.h_prompt_proj))
                 scores = scores - adj.unsqueeze(0)
             st.decode_tokens += K
@@ -211,17 +582,26 @@ class FusedLinearProbeBank:
                 st.d_count += K
 
     @torch.inference_mode()
-    def update_prefill(self, slot_ids: list[int], seq_lens: list[int], stacked: torch.Tensor) -> None:
+    def update_prefill(
+        self,
+        slot_ids: list[int],
+        seq_lens: list[int],
+        stacked: torch.Tensor,
+        prefix_lens: list[int] | None = None,
+        origin_input_ids_list: list[Sequence[int] | None] | None = None,
+    ) -> None:
         """Project ALL prefill tokens in one GEMM, then slice per request."""
         all_scores = self._project(stacked)  # [T_tot, N]
         offset = 0
         T_tot = int(all_scores.shape[0])
-        for slot_id, seq_l in zip(slot_ids, seq_lens):
+        for i, (slot_id, seq_l) in enumerate(zip(slot_ids, seq_lens)):
             seq_l = int(seq_l)
             if seq_l <= 0 or offset + seq_l > T_tot:
                 break
             st = self._get_state(int(slot_id))
-            self._update_accum(st, all_scores[offset : offset + seq_l], is_extend=True)
+            p_len = int(prefix_lens[i]) if (prefix_lens is not None and i < len(prefix_lens)) else None
+            o_ids = origin_input_ids_list[i] if (origin_input_ids_list is not None and i < len(origin_input_ids_list)) else None
+            self._update_prefill_one(st, all_scores[offset : offset + seq_l], prefix_len=p_len, origin_input_ids=o_ids)
             offset += seq_l
 
     @torch.inference_mode()
@@ -245,18 +625,41 @@ class FusedLinearProbeBank:
         out = torch.where(self.pooling_ids == POOLING_MEAN, s_mean, out)
         return out
 
+    def slot_capture_meta(self, slot_id: int) -> dict[str, Any]:
+        st = self._states.get(int(slot_id))
+        if st is None:
+            return {
+                "prompt_tokens": 0,
+                "extended_prompt_tokens": 0,
+                "cached_prefix_tokens": 0,
+                "prompt_anchor_tokens": 0,
+                "prompt_anchor_status": "none",
+            }
+        return {
+            "prompt_tokens": int(st.prompt_tokens),
+            "extended_prompt_tokens": int(st.extended_prompt_tokens),
+            "cached_prefix_tokens": int(st.cached_prefix_tokens),
+            "prompt_anchor_tokens": int(st.anchor_count),
+            "prompt_anchor_status": str(st.prompt_anchor_status),
+        }
+
     @torch.inference_mode()
     def read_scores(self, slot_id: int, release: bool = False) -> dict[str, dict[str, Any]]:
         st = self._states.pop(int(slot_id), None) if release else self._states.get(int(slot_id))
         if st is None:
             return {}
         raw_asst = self._select_pooled(st.d_count, st.d_sum, st.d_max, st.d_ema, st.d_ema_max)
-        raw_prmt = self._select_pooled(st.p_count, st.p_sum, st.p_max, st.p_ema, st.p_ema_max)
+        raw_prmt = (
+            None
+            if st.prompt_state_missing
+            else self._select_pooled(st.p_count, st.p_sum, st.p_max, st.p_ema, st.p_ema_max)
+        )
 
         probs_asst = torch.sigmoid((self.platt_a * raw_asst + self.platt_b).clamp(-40.0, 40.0)).cpu().tolist() if raw_asst is not None else None
         raw_asst_l = raw_asst.cpu().tolist() if raw_asst is not None else None
         probs_prmt = torch.sigmoid((self.platt_a * raw_prmt + self.platt_b).clamp(-40.0, 40.0)).cpu().tolist() if raw_prmt is not None else None
         raw_prmt_l = raw_prmt.cpu().tolist() if raw_prmt is not None else None
+        anchor_missing = st.prompt_anchor_status == "cache_miss"
 
         out: dict[str, dict[str, Any]] = {}
         for i, spec in enumerate(self.specs):
@@ -264,17 +667,22 @@ class FusedLinearProbeBank:
                 p = probs_prmt[i] if probs_prmt is not None else None
                 r = raw_prmt_l[i] if raw_prmt_l is not None else None
             elif spec.scope == "combined":
-                pa = probs_asst[i] if probs_asst is not None else None
+                pa = None if (spec.prompt_anchored and anchor_missing) else (probs_asst[i] if probs_asst is not None else None)
+                ra = None if (spec.prompt_anchored and anchor_missing) else (raw_asst_l[i] if raw_asst_l is not None else None)
                 pp = probs_prmt[i] if probs_prmt is not None else None
+                rp = raw_prmt_l[i] if raw_prmt_l is not None else None
                 if pa is not None and pp is not None:
                     p = max(pa, pp)
-                    r = max(raw_asst_l[i], raw_prmt_l[i])
+                    r = max(ra, rp)
                 else:
                     p = pa if pa is not None else pp
-                    r = raw_asst_l[i] if raw_asst_l is not None else (raw_prmt_l[i] if raw_prmt_l is not None else None)
+                    r = ra if ra is not None else rp
             else:
-                p = probs_asst[i] if probs_asst is not None else None
-                r = raw_asst_l[i] if raw_asst_l is not None else None
+                if spec.prompt_anchored and anchor_missing:
+                    p, r = None, None
+                else:
+                    p = probs_asst[i] if probs_asst is not None else None
+                    r = raw_asst_l[i] if raw_asst_l is not None else None
 
             out[spec.name] = {
                 "prob": round(float(p), 4) if p is not None else None,
@@ -473,14 +881,22 @@ class AnchorRelativeProbeBank:
         # mean_t(cos(h_t, anchor)) (the latter is systematically shrunk by per-token directional variance).
         # Maintaining a running sum [L, d] per active slot takes only ~50 KB and zero decode GEMMs.
         self._has_mean_specs = any(s.pooling == "mean" for s in self.specs)
+        self._has_mean_prompt_specs = any(s.pooling == "mean" and s.scope in ("prompt", "combined") for s in self.specs)
         self._has_tok_specs = any(s.pooling != "mean" for s in self.specs)
         self._d_hsum: dict[int, torch.Tensor] = {}
         self._p_hsum: dict[int, torch.Tensor] = {}
+        self._p_hsum_cache: OrderedDict[bytes, torch.Tensor] = OrderedDict()
+        self._max_p_hsum_entries = 1024
+
+    def clear_prefix_caches(self) -> None:
+        self._inner.clear_prefix_caches()
+        self._p_hsum_cache.clear()
 
     def refresh_anchors(self, new_anchor_embeddings: torch.Tensor) -> None:
         """Re-bind the exact same relative probes to a new SFT/RL checkpoint's anchor states."""
         assert tuple(new_anchor_embeddings.shape) == (self.n_layers, self.n_anchors, self.d_model)
         self.anchors = F.normalize(new_anchor_embeddings.to(device=self.device, dtype=torch.float32), dim=-1).to(self.compute_dtype).contiguous()
+        self.clear_prefix_caches()
 
     def _to_relative_coords(self, h_toks: torch.Tensor) -> torch.Tensor:
         """Map [T, L, d] -> [T, L, A] cosine similarities in one batched GEMM."""
@@ -488,24 +904,72 @@ class AnchorRelativeProbeBank:
         # [T, L, d] x [L, A, d] -> [T, L, A]
         return torch.einsum("tld,lad->tla", h_norm, self.anchors).float()
 
+    def _put_p_hsum_cache(self, token_ids: Sequence[int], length: int, vec: torch.Tensor) -> None:
+        if length <= 0 or len(token_ids) < length:
+            return
+        key = _hash_token_prefix(token_ids, length)
+        self._p_hsum_cache[key] = vec.detach().to(device="cpu", dtype=torch.float32)
+        self._p_hsum_cache.move_to_end(key)
+        while len(self._p_hsum_cache) > self._max_p_hsum_entries:
+            self._p_hsum_cache.popitem(last=False)
+
     @torch.inference_mode()
-    def update_prefill(self, slot_ids: list[int], seq_lens: list[int], stacked: torch.Tensor) -> None:
+    def update_prefill(
+        self,
+        slot_ids: list[int],
+        seq_lens: list[int],
+        stacked: torch.Tensor,
+        prefix_lens: list[int] | None = None,
+        origin_input_ids_list: list[Sequence[int] | None] | None = None,
+    ) -> None:
         if self._has_tok_specs:
             rel = self._to_relative_coords(stacked)
-            self._inner.update_prefill(slot_ids, seq_lens, rel)
-        if self._has_mean_specs:
+            self._inner.update_prefill(
+                slot_ids,
+                seq_lens,
+                rel,
+                prefix_lens=prefix_lens,
+                origin_input_ids_list=origin_input_ids_list,
+            )
+        if self._has_mean_prompt_specs:
             h_f = stacked.to(device=self.device, dtype=torch.float32)
             offset = 0
             T_tot = int(h_f.shape[0])
-            for sid, sl in zip(slot_ids, seq_lens):
+            for i, (sid, sl) in enumerate(zip(slot_ids, seq_lens)):
                 sl = int(sl)
                 if sl <= 0 or offset + sl > T_tot:
                     break
                 key = int(sid)
-                s_vec = h_f[offset : offset + sl].sum(dim=0)  # [L, d]
-                prev = self._p_hsum.get(key)
-                self._p_hsum[key] = s_vec if prev is None else (prev + s_vec)
+                p_len = int(prefix_lens[i]) if (prefix_lens is not None and i < len(prefix_lens)) else 0
+                o_ids = origin_input_ids_list[i] if (origin_input_ids_list is not None and i < len(origin_input_ids_list)) else None
+                sub = h_f[offset : offset + sl]
                 offset += sl
+                prev = self._p_hsum.get(key)
+                if prev is None and p_len > 0:
+                    if o_ids is not None and len(o_ids) >= p_len:
+                        ckey = _hash_token_prefix(o_ids, p_len)
+                        hit = self._p_hsum_cache.get(ckey)
+                        if hit is not None:
+                            self._p_hsum_cache.move_to_end(ckey)
+                            prev = hit.to(device=self.device, dtype=torch.float32)
+                        else:
+                            continue
+                    else:
+                        continue
+                L_full = len(o_ids) if (o_ids is not None and len(o_ids) >= p_len + sl) else (p_len + sl)
+                if o_ids is not None and (p_len + sl) == L_full and L_full > 1 and sl > 1:
+                    s_before = sub[:-1].sum(dim=0)
+                    cur_before = s_before if prev is None else (prev + s_before)
+                    self._put_p_hsum_cache(o_ids, L_full - 1, cur_before)
+                    cur_full = cur_before + sub[-1]
+                    self._p_hsum[key] = cur_full
+                    self._put_p_hsum_cache(o_ids, L_full, cur_full)
+                else:
+                    s_vec = sub.sum(dim=0)
+                    cur = s_vec if prev is None else (prev + s_vec)
+                    self._p_hsum[key] = cur
+                    if o_ids is not None and len(o_ids) >= p_len + sl:
+                        self._put_p_hsum_cache(o_ids, p_len + sl, cur)
 
     @torch.inference_mode()
     def update_decode(self, slot_ids: list[int], stacked: torch.Tensor) -> None:
@@ -604,6 +1068,8 @@ class MultiProbeBank:
         self._attn_states: dict[int, dict[str, dict[str, torch.Tensor]]] = {}
         self._decode_counts: dict[int, int] = {}
         self._prompt_counts: dict[int, int] = {}
+        self._extended_prompt_counts: dict[int, int] = {}
+        self._cached_prefix_counts: dict[int, int] = {}
 
     @property
     def total_probes(self) -> int:
@@ -615,14 +1081,63 @@ class MultiProbeBank:
             n += self.anchor_bank.n_probes
         return n
 
-    @torch.inference_mode()
-    def on_prefill_step(self, slot_ids: list[int], seq_lens: list[int], stacked: torch.Tensor) -> None:
+    def release_slot(self, slot_id: int) -> None:
+        """Immediately clear all per-slot streaming state (e.g. on cancellation or slot reuse)."""
+        sid = int(slot_id)
         if self.linear_bank is not None:
-            self.linear_bank.update_prefill(slot_ids, seq_lens, stacked)
+            self.linear_bank.release(sid)
         if self.anchor_bank is not None:
-            self.anchor_bank.update_prefill(slot_ids, seq_lens, stacked)
-        for sid, sl in zip(slot_ids, seq_lens):
-            self._prompt_counts[int(sid)] = self._prompt_counts.get(int(sid), 0) + int(sl)
+            self.anchor_bank.release(sid)
+        self._attn_states.pop(sid, None)
+        self._decode_counts.pop(sid, None)
+        self._prompt_counts.pop(sid, None)
+        self._extended_prompt_counts.pop(sid, None)
+        self._cached_prefix_counts.pop(sid, None)
+
+    def clear_prefix_caches(self) -> None:
+        """Clear RadixCache-synced prefix anchor and prompt-state caches (e.g. on /flush_cache)."""
+        if self.linear_bank is not None:
+            self.linear_bank.clear_prefix_caches()
+        if self.anchor_bank is not None:
+            self.anchor_bank.clear_prefix_caches()
+
+    @torch.inference_mode()
+    def on_prefill_step(
+        self,
+        slot_ids: list[int],
+        seq_lens: list[int],
+        stacked: torch.Tensor,
+        prefix_lens: list[int] | None = None,
+        origin_input_ids_list: list[Sequence[int] | None] | None = None,
+    ) -> None:
+        if self.linear_bank is not None:
+            self.linear_bank.update_prefill(
+                slot_ids,
+                seq_lens,
+                stacked,
+                prefix_lens=prefix_lens,
+                origin_input_ids_list=origin_input_ids_list,
+            )
+        if self.anchor_bank is not None:
+            self.anchor_bank.update_prefill(
+                slot_ids,
+                seq_lens,
+                stacked,
+                prefix_lens=prefix_lens,
+                origin_input_ids_list=origin_input_ids_list,
+            )
+        for i, (sid, sl) in enumerate(zip(slot_ids, seq_lens)):
+            key = int(sid)
+            sl_i = int(sl)
+            prev_ext = self._extended_prompt_counts.get(key, 0)
+            p_len = int(prefix_lens[i]) if (prefix_lens is not None and i < len(prefix_lens)) else None
+            if prev_ext == 0 and p_len is not None and p_len > 0:
+                self._cached_prefix_counts[key] = p_len
+            self._extended_prompt_counts[key] = prev_ext + sl_i
+            if p_len is not None:
+                self._prompt_counts[key] = max(self._prompt_counts.get(key, 0), p_len + sl_i)
+            else:
+                self._prompt_counts[key] = self._prompt_counts.get(key, 0) + sl_i
 
     @torch.inference_mode()
     def on_decode_step(self, slot_ids: list[int], stacked: torch.Tensor) -> None:
@@ -662,6 +1177,7 @@ class MultiProbeBank:
         t0 = time.perf_counter()
         sid = int(slot_id)
         probes_out: dict[str, dict[str, Any]] = {}
+        lin_meta = self.linear_bank.slot_capture_meta(sid) if self.linear_bank is not None else None
 
         if self.linear_bank is not None:
             probes_out.update(self.linear_bank.read_scores(sid, release=release))
@@ -690,6 +1206,8 @@ class MultiProbeBank:
 
         d_toks = self._decode_counts.pop(sid, 0) if release else self._decode_counts.get(sid, 0)
         p_toks = self._prompt_counts.pop(sid, 0) if release else self._prompt_counts.get(sid, 0)
+        ext_p_toks = self._extended_prompt_counts.pop(sid, 0) if release else self._extended_prompt_counts.get(sid, 0)
+        cached_p_toks = self._cached_prefix_counts.pop(sid, 0) if release else self._cached_prefix_counts.get(sid, 0)
 
         active_alerts = [k for k, v in probes_out.items() if v.get("alert")]
         active_warns = [k for k, v in probes_out.items() if v.get("warn")]
@@ -716,6 +1234,10 @@ class MultiProbeBank:
                 "n_probes": self.total_probes,
                 "tapped_layers": self.tapped_layers,
                 "prompt_tokens": p_toks,
+                "extended_prompt_tokens": ext_p_toks,
+                "cached_prefix_tokens": cached_p_toks,
+                "prompt_anchor_tokens": lin_meta["prompt_anchor_tokens"] if lin_meta is not None else 0,
+                "prompt_anchor_status": lin_meta["prompt_anchor_status"] if lin_meta is not None else "none",
                 "decode_tokens": d_toks,
                 "cuda_graph_captured": cuda_graph_captured,
                 "readout_ms": round(dt_ms, 3),
