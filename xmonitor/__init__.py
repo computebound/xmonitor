@@ -1,10 +1,12 @@
-"""`xmonitor` — Engine-agnostic, sub-millisecond streaming activation probe bank.
+"""`xmonitor` — Streaming residual-stream monitor interface and fused probe bank."""
 
-Provides the shared PyTorch `MultiProbeBank` contract consumed identically by
-`xmonitor-sglang`, `xmonitor-vllm`, and `xmonitor-llamacpp`, and exported by
-`xmonitor-train`.
-"""
-
+from .monitor import (
+    CUSTOM_MONITOR_FORMAT,
+    StreamingMonitor,
+    is_custom_monitor_spec,
+    load_monitor,
+    save_custom_monitor,
+)
 from .streaming_bank import (
     AnchorRelativeProbeBank,
     ExpDecayStreamingAttentionProbe,
@@ -19,6 +21,11 @@ from .streaming_bank import (
 __version__ = "0.2.1"
 
 __all__ = [
+    "CUSTOM_MONITOR_FORMAT",
+    "StreamingMonitor",
+    "is_custom_monitor_spec",
+    "load_monitor",
+    "save_custom_monitor",
     "AnchorRelativeProbeBank",
     "ExpDecayStreamingAttentionProbe",
     "FusedLinearProbeBank",
