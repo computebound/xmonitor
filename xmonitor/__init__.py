@@ -1,28 +1,31 @@
-"""xmonitor: Unified Decision Model Umbrella for Inline & Black-Box Agent Monitoring.
+"""`xmonitor` — Engine-agnostic, sub-millisecond streaming activation probe bank.
 
-Organizes agent monitoring into three clean decision-model categories sharing a single
-policy-free OpenAI-compatible `x_monitor` telemetry wire schema:
-  1. Representation Decision Models (White-Box / Inline):
-       Goodfire DoM, Apollo Linear Probes, DeepMind Attention / MultiMax / Max-of-Rolling-Means,
-       Stateless MLP, and Prompt-Anchored Causal Multi-Layer Companion (DFlash-KV).
-  2. Text Decision Models (Black-Box):
-       TF-IDF / Lexical, autotrust/JEV-9B, supervised Qwen3-4B, and Prompted Qwen3.8-27B Judge.
-  3. Mixed Decision Models (Representation + Text):
-       Sub-ms Inline Fusion (Rep + Fast Text) and Two-Stage Cascade (Rep Stage 1 -> Text Stage 2).
+Provides the shared PyTorch `MultiProbeBank` contract consumed identically by
+`xmonitor-sglang`, `xmonitor-vllm`, and `xmonitor-llamacpp`, and exported by
+`xmonitor-train`.
 """
 
-from .schema import (
-    CalibratedAlerts,
-    DecisionModelCategory,
-    MonitorMetadata,
-    WindowTraceItem,
-    XMonitorTelemetry,
+from .streaming_bank import (
+    AnchorRelativeProbeBank,
+    ExpDecayStreamingAttentionProbe,
+    FusedLinearProbeBank,
+    MultiProbeBank,
+    PROMPT_ANCHOR_WINDOW,
+    ProbeSpec,
+    _hash_token_prefix,
+    convert_legacy_checkpoint_to_bank,
 )
 
+__version__ = "0.2.1"
+
 __all__ = [
-    "CalibratedAlerts",
-    "DecisionModelCategory",
-    "MonitorMetadata",
-    "WindowTraceItem",
-    "XMonitorTelemetry",
+    "AnchorRelativeProbeBank",
+    "ExpDecayStreamingAttentionProbe",
+    "FusedLinearProbeBank",
+    "MultiProbeBank",
+    "PROMPT_ANCHOR_WINDOW",
+    "ProbeSpec",
+    "_hash_token_prefix",
+    "convert_legacy_checkpoint_to_bank",
+    "__version__",
 ]

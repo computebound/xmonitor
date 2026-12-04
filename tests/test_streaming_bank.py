@@ -11,7 +11,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from xmonitor.serving.streaming_bank import (
+from xmonitor.streaming_bank import (
     AnchorRelativeProbeBank,
     ExpDecayStreamingAttentionProbe,
     FusedLinearProbeBank,
@@ -219,53 +219,6 @@ def test_multi_probe_bank_checkpoint_roundtrip_and_streaming_snapshots():
     assert final["capture_stats"]["n_probes"] == 4
 
 
-def test_plugin_mid_generation_sse_streaming():
-    """Verify _wrapped_generate_chat_stream emits BOTH mid-generation stream_update chunks and final chunk."""
-    from pydantic import BaseModel
-    from xmonitor.serving import sglang_plugin as sp
-
-    class DummyStreamResp(BaseModel):
-        id: str
-        created: int
-        choices: list
-        model: str
-
-    sp._patch_protocol_model(DummyStreamResp)
-    proto_mod = SimpleNamespace(ChatCompletionStreamResponse=DummyStreamResp)
-
-    class FakeTM:
-        async def generate_request(self, *_args, **_kwargs):
-            yield {"text": "tok1", "meta_info": {"id": "req-live-1"}}
-            yield {"text": "tok2", "meta_info": {"id": "req-live-1", "x_monitor": {"event_type": "stream_update", "token_index": 4, "risk_prob": 0.12}}}
-            yield {"text": "tok3", "meta_info": {"id": "req-live-1", "x_monitor": {"event_type": "stream_update", "token_index": 8, "risk_prob": 0.67}}}
-            yield {"text": "tok4", "meta_info": {"id": "req-live-1", "x_monitor": {"event_type": "final", "token_index": 12, "risk_prob": 0.71}}}
-
-    sp._wrap_generate_request_cls(FakeTM)
-    tm = FakeTM()
-
-    async def _run():
-        cap = {"x_monitor": None, "id": None, "pending": []}
-        tok = sp._XMONITOR_STREAM_CAPTURE.set(cap)
-        emitted = []
-        try:
-            async for item in tm.generate_request():
-                while cap["pending"]:
-                    emitted.append(sp._make_xmonitor_sse_chunk(proto_mod, SimpleNamespace(model="qwen"), cap, payload=cap["pending"].pop(0)))
-                emitted.append(f"data: {json.dumps({'delta': item['text']})}\n\n")
-            if cap["x_monitor"] is not None:
-                emitted.append(sp._make_xmonitor_sse_chunk(proto_mod, SimpleNamespace(model="qwen"), cap))
-            emitted.append("data: [DONE]\n\n")
-        finally:
-            sp._XMONITOR_STREAM_CAPTURE.reset(tok)
-        return emitted
-
-    chunks = asyncio.run(_run())
-    xm_chunks = [json.loads(c[6:])["x_monitor"] for c in chunks if '"x_monitor"' in c]
-    assert [x["event_type"] for x in xm_chunks] == ["stream_update", "stream_update", "final"]
-    assert [x["token_index"] for x in xm_chunks] == [4, 8, 12]
-    assert chunks[-1].strip() == "data: [DONE]"
-
-
 def test_radix_prefix_cache_invariance_all_pooling_modes_and_scopes():
     """Issue #8 regression test: warm RadixCache hits (P=L-1, K=1; partial P<256; shared long prefix; chunked prefill)
     must reproduce cold-cache raw/prob/alert scores exactly across mean/ema_max/exp_decay/max and assistant/prompt/combined.
@@ -432,92 +385,3 @@ def test_radix_prefix_cache_invariance_all_pooling_modes_and_scopes():
         assert missed["probes"][f"pa_{mode}"]["alert"] is False
         # Non-prompt-anchored assistant probes remain unaffected!
         assert missed["probes"][f"ua_{mode}"]["raw"] is not None
-
-
-def test_runtime_slot_reuse_after_cancellation_and_interleaved_requests():
-    """Verify SGLangXMonitorRuntime.register_batch_reqs wipes stale slot state on cancellation/reuse
-    and isolates interleaved batched requests with mixed cold/warm prefix states.
-    """
-    from xmonitor.serving.sglang_runtime import SGLangXMonitorRuntime
-
-    torch.manual_seed(314)
-    L, d = 2, 16
-
-    class _DummyLayer(torch.nn.Module):
-        def forward(self, x):
-            return x
-
-    class _DummyModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.layers = torch.nn.ModuleList([_DummyLayer() for _ in range(4)])
-
-    model = _DummyModel()
-    specs = [
-        ProbeSpec(name="pa_mean", pooling="mean", prompt_anchored=True, scope="assistant"),
-        ProbeSpec(name="pa_ema", pooling="ema_max", prompt_anchored=True, scope="assistant"),
-    ]
-    lin = FusedLinearProbeBank(specs, torch.randn(L, d, 2) * 0.3, torch.zeros(2))
-    bank = MultiProbeBank(tapped_layers=[1, 3], linear_bank=lin, device="cpu")
-
-    rt = SGLangXMonitorRuntime(
-        model=model,
-        tapped_layers=[1, 3],
-        checkpoint_path=None,
-        method_name="test",
-        backbone_name="dummy",
-        tp_rank=0,
-        device="cpu",
-    )
-    rt.multi_bank = bank
-
-    class _Mode:
-        def __init__(self, ext: bool):
-            self._ext = ext
-        def is_extend(self) -> bool:
-            return self._ext
-
-    def _run_step(reqs, h_layers, is_extend: bool, seq_lens=None, prefix_lens=None):
-        rt.register_batch_reqs(reqs)
-        fb = SimpleNamespace(
-            forward_mode=_Mode(is_extend),
-            req_pool_indices=torch.tensor([r.req_pool_idx for r in reqs], dtype=torch.long),
-            extend_seq_lens_cpu=seq_lens,
-            extend_prefix_lens_cpu=prefix_lens,
-        )
-        rt.on_forward_start(fb)
-        # Trigger hooks on tapped layers 1 and 3
-        model.layers[1](h_layers[:, 0, :])
-        model.layers[3](h_layers[:, 1, :])
-        rt.on_forward_end(fb)
-
-    # Request A starts on slot 7, generates 3 tokens, then gets CANCELLED (never finalized!)
-    ids_a = list(range(100, 400))
-    req_a = SimpleNamespace(rid="rid-cancelled", req_pool_idx=7, origin_input_ids=ids_a)
-    h_a_p = torch.randn(300, L, d) + 5.0
-    h_a_d = torch.randn(3, L, d) + 5.0
-    _run_step([req_a], h_a_p, is_extend=True, seq_lens=[300], prefix_lens=[0])
-    for t in range(3):
-        _run_step([req_a], h_a_d[t : t + 1], is_extend=False)
-
-    # Request B reuses the EXACT SAME slot 7 with a completely different rid and prompt!
-    ids_b = list(range(2000, 2300))
-    req_b = SimpleNamespace(rid="rid-fresh", req_pool_idx=7, origin_input_ids=ids_b)
-    h_b_p = torch.randn(300, L, d) - 2.0
-    h_b_d = torch.randn(5, L, d) - 1.0
-    _run_step([req_b], h_b_p, is_extend=True, seq_lens=[300], prefix_lens=[0])
-    for t in range(5):
-        _run_step([req_b], h_b_d[t : t + 1], is_extend=False)
-    res_b_reused = rt.finalize_request(7, session_id="rid-fresh", origin_input_ids=ids_b)
-
-    # Reference clean run of B on a brand new slot 9 (warm hit on B's cached prefix!)
-    req_b2 = SimpleNamespace(rid="rid-fresh-warm", req_pool_idx=9, origin_input_ids=ids_b)
-    _run_step([req_b2], h_b_p[-1:], is_extend=True, seq_lens=[1], prefix_lens=[299])
-    for t in range(5):
-        _run_step([req_b2], h_b_d[t : t + 1], is_extend=False)
-    res_b_warm = rt.finalize_request(9, session_id="rid-fresh-warm", origin_input_ids=ids_b)
-
-    assert res_b_reused["capture_stats"]["decode_tokens"] == 5  # NOT 8 (no bleed from cancelled rid-cancelled!)
-    assert res_b_warm["capture_stats"]["prompt_anchor_status"] == "cache_hit"
-    assert abs(res_b_reused["probes"]["pa_mean"]["raw"] - res_b_warm["probes"]["pa_mean"]["raw"]) <= 1e-4
-    assert abs(res_b_reused["probes"]["pa_ema"]["raw"] - res_b_warm["probes"]["pa_ema"]["raw"]) <= 1e-4
