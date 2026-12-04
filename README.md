@@ -10,15 +10,16 @@ Works with SGLang, vLLM V1, and llama.cpp without modifying the engine. Scoring 
 pip install git+https://github.com/kedarkolluri/xmonitor.git
 ```
 
-## What is in this repo
+## Components
 
-Just the streaming scorer (`xmonitor/streaming_bank.py`) and `.pt` checkpoint format:
+This package contains only `xmonitor/streaming_bank.py` and the `.pt` checkpoint format:
 - `FusedLinearProbeBank`: packs all linear and difference-of-means classifiers into one matmul per decode step.
 - `AnchorRelativeProbeBank`: cosine similarity against stored anchor embeddings (orthogonal-invariant, transferable across fine-tunes without retraining).
 - `ExpDecayStreamingAttentionProbe`: $O(K)$-state streaming attention over token hidden states.
 - Prefix-cache LRU state: keeps prompt-anchored scores consistent across KV prefix cache hits.
 
-Everything else lives in its own repo:
+## Related repos
+
 - [xmonitor-train](https://github.com/kedarkolluri/xmonitor-train): train classifiers from YAML or JSONL recipes
 - [xmonitor-sglang](https://github.com/kedarkolluri/xmonitor-sglang): SGLang plugin
 - [xmonitor-vllm](https://github.com/kedarkolluri/xmonitor-vllm): vLLM V1 plugin
