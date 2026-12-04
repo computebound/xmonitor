@@ -1,8 +1,8 @@
 # xmonitor
 
-Read intermediate hidden states from a running LLM and run your own PyTorch classifiers, probes, or routers while tokens are being generated.
+Runtime interface and fused streaming scorer for reading intermediate hidden states from a running LLM.
 
-Works with SGLang, vLLM V1, and llama.cpp without modifying the engine (~0.5 ms readout, ~1–4% overhead on 27B with 34 classifiers active).
+Works with SGLang, vLLM V1, and llama.cpp without modifying the engine (~0.5 ms readout, ~1–4% overhead on 27B with 34 classifiers active). No training dependencies.
 
 ## Install
 
@@ -10,31 +10,28 @@ Works with SGLang, vLLM V1, and llama.cpp without modifying the engine (~0.5 ms 
 pip install git+https://github.com/kedarkolluri/xmonitor.git
 ```
 
-## Build your own model
-
-Start with [`TUTORIAL.md`](TUTORIAL.md) and run the 3-second end-to-end example comparing a mean-pooled linear probe, a layer-gated MLP, and a stateful streaming GRU:
-
-```bash
-python examples/build_your_own_monitor.py
-```
-
-Subclass `xmonitor.StreamingMonitor`, save your weights with `save_custom_monitor(...)`, and load your PyTorch class directly in any engine:
-
-```bash
-xmonitor-vllm serve <model> --xmonitor-checkpoint ./my_monitor.pt --xmonitor-stream-interval 16
-# or without saving a wrapper checkpoint:
-xmonitor-vllm serve <model> --xmonitor-checkpoint ./my_monitor.py:MyMonitor@./weights.pt --xmonitor-stream-interval 16
-```
-
 ## Components
 
-- `xmonitor/monitor.py`: `StreamingMonitor` base class, `save_custom_monitor`, and `load_monitor` (used by all three engine plugins).
+- `xmonitor/monitor.py`: `StreamingMonitor` base class, `save_custom_monitor`, and `load_monitor`. Subclass `StreamingMonitor` (`on_prefill_step`, `on_decode_step`, `build_payload`, `release_slot`) to run any PyTorch `nn.Module` live inside vLLM, SGLang, or llama.cpp.
 - `xmonitor/streaming_bank.py`: fused multi-probe bank (`FusedLinearProbeBank`, `AnchorRelativeProbeBank`, `ExpDecayStreamingAttentionProbe`) and prefix-cache LRU state.
-- `examples/build_your_own_monitor.py`: runnable PyTorch comparison + export + streaming parity check.
+
+## Usage
+
+Load any checkpoint or custom `StreamingMonitor` class:
+
+```python
+from xmonitor import load_monitor
+
+monitor, tapped_layers, name = load_monitor("./my_monitor.pt", device="cuda:0")
+# or directly from a Python file:
+monitor, tapped_layers, name = load_monitor("./my_model.py:MyMonitor@./weights.pt", device="cuda:0")
+```
+
+To train your own architectures from scratch (or use built-in extractors, controls, and probes), start in **[xmonitor-train](https://github.com/kedarkolluri/xmonitor-train)** ([TUTORIAL.md](https://github.com/kedarkolluri/xmonitor-train/blob/main/TUTORIAL.md)).
 
 ## Related repos
 
-- [xmonitor-train](https://github.com/kedarkolluri/xmonitor-train): optional dataset loaders, cross-domain hardening, and YAML recipes
+- [xmonitor-train](https://github.com/kedarkolluri/xmonitor-train): training toolkit, custom PyTorch tutorial, extractors, controls, and built-in probes
 - [xmonitor-sglang](https://github.com/kedarkolluri/xmonitor-sglang): SGLang plugin
 - [xmonitor-vllm](https://github.com/kedarkolluri/xmonitor-vllm): vLLM V1 plugin
 - [xmonitor-llamacpp](https://github.com/kedarkolluri/xmonitor-llamacpp): llama.cpp runtime (`cb_eval`)

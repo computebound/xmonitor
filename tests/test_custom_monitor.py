@@ -82,20 +82,3 @@ def test_custom_monitor_save_reload_and_file_spec(tmp_path: pathlib.Path):
     p2 = loaded2.build_payload(10, session_id="s10", event_type="final", release=True)
     assert abs(p1["score"] - p2["score"]) < 1e-6
     assert loaded.decode_count(10) == 0
-
-
-def test_tutorial_script_end_to_end(tmp_path: pathlib.Path):
-    """Verify examples/build_your_own_monitor.py runs cleanly and matches offline scores."""
-    import subprocess
-    import sys
-
-    script = pathlib.Path(__file__).resolve().parents[1] / "examples" / "build_your_own_monitor.py"
-    out_pt = tmp_path / "gru_demo.pt"
-    proc = subprocess.run(
-        [sys.executable, str(script), "--out", str(out_pt), "--epochs", "10"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert out_pt.exists()
-    assert "Reloaded custom:StreamingGRUMonitor" in proc.stdout
