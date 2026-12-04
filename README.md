@@ -7,7 +7,7 @@ Works with SGLang, vLLM V1, and llama.cpp without modifying the engine (~0.5 ms 
 ## Install
 
 ```bash
-pip install git+https://github.com/kedarkolluri/xmonitor.git
+pip install git+https://github.com/computebound/xmonitor.git
 ```
 
 ## Components
@@ -27,16 +27,16 @@ monitor, tapped_layers, name = load_monitor("./my_monitor.pt", device="cuda:0")
 monitor, tapped_layers, name = load_monitor("./my_model.py:MyMonitor@./weights.pt", device="cuda:0")
 ```
 
-To train your own architectures from scratch (or use built-in extractors, controls, and probes), start in **[xmonitor-train](https://github.com/kedarkolluri/xmonitor-train)** ([TUTORIAL.md](https://github.com/kedarkolluri/xmonitor-train/blob/main/TUTORIAL.md)).
+To train your own architectures from scratch (or use built-in extractors, controls, and probes), start in **[xmonitor-train](https://github.com/computebound/xmonitor-train)** ([TUTORIAL.md](https://github.com/computebound/xmonitor-train/blob/main/TUTORIAL.md)).
 
 ## Related repos
 
-- [xmonitor-train](https://github.com/kedarkolluri/xmonitor-train): training toolkit, custom PyTorch tutorial, extractors, controls, and built-in probes
-- [xmonitor-sglang](https://github.com/kedarkolluri/xmonitor-sglang): SGLang plugin
-- [xmonitor-vllm](https://github.com/kedarkolluri/xmonitor-vllm): vLLM V1 plugin
-- [xmonitor-llamacpp](https://github.com/kedarkolluri/xmonitor-llamacpp): llama.cpp runtime (`cb_eval`)
-- [xmonitor-guard](https://github.com/kedarkolluri/xmonitor-guard): streaming HTTP proxy + OpenCode / Pi plugins
-- [xmonitor-blog](https://github.com/kedarkolluri/xmonitor-blog): technical writeups
+- [xmonitor-train](https://github.com/computebound/xmonitor-train): training toolkit, custom PyTorch tutorial, extractors, controls, and built-in probes
+- [xmonitor-sglang](https://github.com/computebound/xmonitor-sglang): SGLang plugin
+- [xmonitor-vllm](https://github.com/computebound/xmonitor-vllm): vLLM V1 plugin
+- [xmonitor-llamacpp](https://github.com/computebound/xmonitor-llamacpp): llama.cpp runtime (`cb_eval`)
+- [xmonitor-guard](https://github.com/computebound/xmonitor-guard): streaming HTTP proxy + OpenCode / Pi plugins
+- [xmonitor-blog](https://github.com/computebound/xmonitor-blog): technical writeups
 
 ## Tests
 
