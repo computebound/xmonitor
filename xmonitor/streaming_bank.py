@@ -1330,3 +1330,52 @@ class MultiProbeBank:
                 for name, (spec, mod) in self.attn_probes.items()
             }
         return out
+
+
+def convert_legacy_checkpoint_to_bank(
+    ckpt: dict[str, Any],
+    *,
+    method: str = "auto",
+    device: str | torch.device = "cpu",
+    abort_probe: str | None = None,
+) -> tuple[MultiProbeBank, list[int], str]:
+    """Bridge legacy v0.1 DoM / linear checkpoints into `MultiProbeBank` for any serving engine."""
+    entry = ckpt
+    chosen = method
+    if isinstance(ckpt.get("methods"), dict):
+        methods = ckpt["methods"]
+        if method == "auto" or method not in methods:
+            chosen = next(iter(methods.keys()))
+        entry = methods[chosen]
+
+    layers = [int(x) for x in (entry.get("tapped_layers") or ckpt.get("tapped_layers") or [])]
+    w_raw = entry.get("weights") if entry.get("weights") is not None else entry.get("w")
+    if w_raw is None:
+        raise ValueError(
+            f"[xmonitor] Checkpoint format not recognized as xmonitor_v2_multi_probe_bank "
+            f"and no linear/DoM weights found under method={chosen!r}."
+        )
+    w = torch.as_tensor(w_raw, dtype=torch.float32)
+    if w.ndim == 2:
+        w = w.unsqueeze(-1)  # [L, d, 1]
+    elif w.ndim == 1:
+        w = w.view(max(1, len(layers)), -1, 1)
+    b = torch.as_tensor([float(entry.get("bias", 0.0))], dtype=torch.float32)
+    spec = ProbeSpec(
+        name=str(chosen if chosen != "auto" else "legacy_probe"),
+        category="misalignment",
+        kind="dom",
+        pooling=str(entry.get("pooling", "mean")),
+        platt_a=float(entry.get("platt_a", 1.0)),
+        platt_b=float(entry.get("platt_b", 0.0)),
+        tau_warn=float(entry.get("tau_warn", 0.30)),
+        tau_alert=float(entry.get("tau_alert", 0.50)),
+    )
+    lin_bank = FusedLinearProbeBank([spec], w, b, device=device)
+    bank = MultiProbeBank(
+        tapped_layers=layers,
+        linear_bank=lin_bank,
+        abort_probe=abort_probe,
+        device=device,
+    )
+    return bank, layers, spec.name
