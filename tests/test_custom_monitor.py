@@ -8,7 +8,16 @@ import pytest
 torch = pytest.importorskip("torch")
 import torch.nn as nn
 
-from xmonitor import CompositeMonitor, StreamingMonitor, is_custom_monitor_spec, load_monitor, save_custom_monitor
+from xmonitor import (
+    CompositeMonitor,
+    StreamingMonitor,
+    describe_monitor,
+    filter_xmonitor_payload,
+    is_custom_monitor_spec,
+    load_monitor,
+    parse_xmonitor_request_spec,
+    save_custom_monitor,
+)
 
 
 class _TinyMLPMonitor(StreamingMonitor):
@@ -168,4 +177,65 @@ def test_composite_monitor_deduplicates_colliding_aliases() -> None:
     assert len(set(names2)) == 3
     assert names2 == ["m_2", "m", "m_3"]
     assert len(comp2.monitors) == 3
+
+
+def test_describe_monitor_and_per_request_selection() -> None:
+    from xmonitor import FusedLinearProbeBank, MultiProbeBank, ProbeSpec
+
+    d = 8
+    specs = [
+        ProbeSpec(name="p_alpha", category="safety", kind="linear", pooling="mean", tau_warn=0.2, tau_alert=0.5),
+        ProbeSpec(name="p_beta", category="persona", kind="linear", pooling="mean", tau_warn=0.2, tau_alert=0.5),
+    ]
+    bank = MultiProbeBank(
+        tapped_layers=[1, 3],
+        linear_bank=FusedLinearProbeBank(specs, torch.ones(2, d, 2) * 0.25, torch.tensor([0.5, -2.0]), device="cpu"),
+        device="cpu",
+    )
+    mlp = _TinyMLPMonitor(tapped_layers=[0, 2], d_model=d)
+    comp = CompositeMonitor([("probes", bank, [1, 3]), ("custom", mlp, [0, 2])])
+
+    # 1. Model-scoped metadata description
+    desc = describe_monitor(comp)
+    assert desc["tapped_layers"] == [0, 1, 2, 3]
+    assert [m["name"] for m in desc["monitors"]] == ["probes", "custom"]
+    assert desc["monitors"][0]["probes"] == ["p_alpha", "p_beta"]
+    assert desc["monitors"][1]["tapped_layers"] == [0, 2]
+
+    # 2. Execution-time per-slot selection skips unselected child monitors
+    comp.set_slot_monitors(7, ["custom"])
+    h = torch.ones(1, 4, d)
+    comp.on_prefill_step([7], [1], h)
+    comp.on_decode_step([7], h)
+    assert bank.decode_count(7) == 0
+    assert mlp.decode_count(7) == 1
+    p_custom = comp.build_payload(7, session_id="s7", event_type="final", release=True)
+    assert list(p_custom["monitors"].keys()) == ["custom"]
+    assert p_custom["capture_stats"]["n_monitors"] == 1
+
+    # 3. Payload filtering: disable, monitor subset, probe subset, unknown monitor warning
+    comp.on_prefill_step([8], [1], h)
+    comp.on_decode_step([8], h)
+    full = comp.build_payload(8, session_id="s8", event_type="final", release=True)
+
+    assert filter_xmonitor_payload(full, False) is None
+    assert filter_xmonitor_payload(full, {"enabled": False}) is None
+
+    only_probes = filter_xmonitor_payload(full, ["probes"])
+    assert only_probes is not None
+    assert list(only_probes["monitors"].keys()) == ["probes"]
+    assert set(only_probes["probes"].keys()) == {"p_alpha", "p_beta"}
+
+    one_probe = filter_xmonitor_payload(full, {"monitors": ["probes"], "probes": ["p_beta"]})
+    assert one_probe is not None
+    assert list(one_probe["probes"].keys()) == ["p_beta"]
+    assert one_probe["capture_stats"]["n_probes"] == 1
+
+    typo = filter_xmonitor_payload(full, ["probes", "does_not_exist"])
+    assert typo is not None
+    assert "unknown_monitor:does_not_exist" in typo["warnings"]
+
+    with pytest.raises(ValueError):
+        parse_xmonitor_request_spec(12345)
+
 

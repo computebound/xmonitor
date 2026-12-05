@@ -1081,6 +1081,16 @@ class MultiProbeBank:
             n += self.anchor_bank.n_probes
         return n
 
+    @property
+    def probe_names(self) -> list[str]:
+        names: list[str] = []
+        if self.linear_bank is not None:
+            names.extend(s.name for s in self.linear_bank.specs)
+        if self.anchor_bank is not None:
+            names.extend(s.name for s in self.anchor_bank.specs)
+        names.extend(self.attn_probes.keys())
+        return names
+
     def release_slot(self, slot_id: int) -> None:
         """Immediately clear all per-slot streaming state (e.g. on cancellation or slot reuse)."""
         sid = int(slot_id)

@@ -170,6 +170,16 @@ class CompositeMonitor(StreamingMonitor):
             if inferred_d is not None:
                 break
         self.d_model: int | None = inferred_d
+        # Optional per-slot monitor allowlist (None = run all children)
+        self._slot_active_monitors: dict[int, set[str]] = {}
+
+    def set_slot_monitors(self, slot_id: int, monitor_names: Sequence[str] | None) -> None:
+        """Restrict which child monitors execute for `slot_id` (`None` = all)."""
+        sid = int(slot_id)
+        if monitor_names is None:
+            self._slot_active_monitors.pop(sid, None)
+        else:
+            self._slot_active_monitors[sid] = {str(n) for n in monitor_names}
 
     @property
     def monitors(self) -> dict[str, Any]:
@@ -193,9 +203,12 @@ class CompositeMonitor(StreamingMonitor):
         prefix_lens: Sequence[int] | None = None,
         origin_input_ids_list: Sequence[Sequence[int] | None] | None = None,
     ) -> None:
-        for (_name, mon, _layers), idx in zip(self._children, self._child_slices):
+        restricted = self._slot_active_monitors
+        for (name, mon, _layers), idx in zip(self._children, self._child_slices):
             fn = getattr(mon, "on_prefill_step", None)
-            if callable(fn):
+            if not callable(fn):
+                continue
+            if not restricted:
                 fn(
                     slot_ids,
                     seq_lens,
@@ -203,10 +216,65 @@ class CompositeMonitor(StreamingMonitor):
                     prefix_lens=prefix_lens,
                     origin_input_ids_list=origin_input_ids_list,
                 )
+                continue
+
+            # Filter batch entries to only slots that enabled this child monitor
+            active_pos = [
+                i for i, sid in enumerate(slot_ids)
+                if (int(sid) not in restricted) or (name in restricted[int(sid)])
+            ]
+            if not active_pos:
+                continue
+            if len(active_pos) == len(slot_ids):
+                fn(
+                    slot_ids,
+                    seq_lens,
+                    self._slice_h(h_stacked, idx),
+                    prefix_lens=prefix_lens,
+                    origin_input_ids_list=origin_input_ids_list,
+                )
+                continue
+
+            # Slice packed prefill tokens for the active slots
+            h_child = self._slice_h(h_stacked, idx)
+            sub_sids = [slot_ids[i] for i in active_pos]
+            sub_lens = [int(seq_lens[i]) for i in active_pos]
+            sub_pref = [prefix_lens[i] for i in active_pos] if prefix_lens is not None else None
+            sub_oids = [origin_input_ids_list[i] for i in active_pos] if origin_input_ids_list is not None else None
+            active_set = set(active_pos)
+            tok_chunks: list[torch.Tensor] = []
+            offset = 0
+            for i, slen in enumerate(seq_lens):
+                sl = int(slen)
+                if i in active_set and sl > 0:
+                    tok_chunks.append(h_child[offset : offset + sl])
+                offset += sl
+            sub_h = torch.cat(tok_chunks, dim=0) if tok_chunks else h_child[:0]
+            fn(
+                sub_sids,
+                sub_lens,
+                sub_h,
+                prefix_lens=sub_pref,
+                origin_input_ids_list=sub_oids,
+            )
 
     def on_decode_step(self, slot_ids: Sequence[int], h_stacked: torch.Tensor) -> None:
-        for (_name, mon, _layers), idx in zip(self._children, self._child_slices):
-            mon.on_decode_step(slot_ids, self._slice_h(h_stacked, idx))
+        restricted = self._slot_active_monitors
+        for (name, mon, _layers), idx in zip(self._children, self._child_slices):
+            if not restricted:
+                mon.on_decode_step(slot_ids, self._slice_h(h_stacked, idx))
+                continue
+            active_pos = [
+                i for i, sid in enumerate(slot_ids)
+                if (int(sid) not in restricted) or (name in restricted[int(sid)])
+            ]
+            if not active_pos:
+                continue
+            h_child = self._slice_h(h_stacked, idx)
+            if len(active_pos) == len(slot_ids):
+                mon.on_decode_step(slot_ids, h_child)
+            else:
+                mon.on_decode_step([slot_ids[i] for i in active_pos], h_child[active_pos])
 
     def decode_count(self, slot_id: int) -> int:
         best = 0
@@ -235,7 +303,16 @@ class CompositeMonitor(StreamingMonitor):
         max_tok = 0
         any_ok = False
 
+        sid_i = int(slot_id)
+        allowed = self._slot_active_monitors.get(sid_i)
+        if release:
+            self._slot_active_monitors.pop(sid_i, None)
+
         for name, mon, _layers in self._children:
+            if allowed is not None and name not in allowed:
+                if release:
+                    mon.release_slot(slot_id)
+                continue
             p = mon.build_payload(
                 slot_id,
                 session_id=session_id,
@@ -287,8 +364,8 @@ class CompositeMonitor(StreamingMonitor):
             "probes": merged_probes,
             "monitors": per_monitor,
             "capture_stats": {
-                "n_monitors": len(self._children),
-                "n_probes": len(merged_probes) or self.total_probes,
+                "n_monitors": len(per_monitor),
+                "n_probes": len(merged_probes) if merged_probes else (self.total_probes if allowed is None else 0),
                 "tapped_layers": self.tapped_layers,
                 "decode_tokens": max_tok,
                 "readout_ms": readout_ms,
@@ -297,6 +374,7 @@ class CompositeMonitor(StreamingMonitor):
         }
 
     def release_slot(self, slot_id: int) -> None:
+        self._slot_active_monitors.pop(int(slot_id), None)
         for _name, mon, _layers in self._children:
             mon.release_slot(slot_id)
 
@@ -499,10 +577,14 @@ def load_monitor(
         raise ValueError("No monitor checkpoint or spec provided.")
 
     if len(specs) == 1:
-        _alias, raw = specs[0]
-        mon, layers, mname, _default_alias = _load_single_monitor(
+        alias, raw = specs[0]
+        mon, layers, mname, default_alias = _load_single_monitor(
             raw, device=device, method=method, abort_probe=abort_probe
         )
+        try:
+            setattr(mon, "_xmonitor_alias", alias or default_alias)
+        except Exception:
+            pass
         return mon, layers, mname
 
     loaded_children: list[tuple[str, Any, list[int]]] = []
@@ -514,3 +596,281 @@ def load_monitor(
 
     comp = CompositeMonitor(loaded_children)
     return comp, comp.tapped_layers, f"composite({len(loaded_children)})"
+
+
+def _describe_single_child(name: str, mon: Any, layers: Sequence[int] | None = None) -> dict[str, Any]:
+    child_layers = [int(i) for i in (layers if layers is not None else getattr(mon, "tapped_layers", []) or [])]
+    entry: dict[str, Any] = {
+        "name": str(name),
+        "type": type(mon).__name__,
+        "tapped_layers": child_layers,
+        "n_probes": int(getattr(mon, "total_probes", 1)),
+    }
+    pnames = getattr(mon, "probe_names", None)
+    if isinstance(pnames, (list, tuple)) and pnames:
+        entry["probes"] = [str(p) for p in pnames]
+    return entry
+
+
+def describe_monitor(
+    mon: Any,
+    *,
+    tapped_layers: Sequence[int] | None = None,
+    default_name: str | None = None,
+) -> dict[str, Any]:
+    """Return JSON-serializable model-scoped monitor metadata (for `GET /v1/models`)."""
+    if mon is None:
+        return {
+            "tapped_layers": [int(i) for i in (tapped_layers or [])],
+            "monitors": [],
+        }
+    if isinstance(mon, CompositeMonitor):
+        items = [_describe_single_child(name, child, layers) for name, child, layers in mon._children]
+        union_layers = [int(i) for i in (tapped_layers if tapped_layers is not None else mon.tapped_layers)]
+        return {
+            "tapped_layers": union_layers,
+            "monitors": items,
+        }
+    name = default_name or getattr(mon, "_xmonitor_alias", None) or type(mon).__name__
+    layers = [int(i) for i in (tapped_layers if tapped_layers is not None else getattr(mon, "tapped_layers", []) or [])]
+    return {
+        "tapped_layers": layers,
+        "monitors": [_describe_single_child(str(name), mon, layers)],
+    }
+
+
+_SPEC_DESCRIBE_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def describe_monitor_from_spec(
+    checkpoint_or_spec: str | Path | Sequence[str | Path] | None,
+    *,
+    layers: str | Sequence[int] | None = None,
+    method: str = "auto",
+) -> dict[str, Any]:
+    """Describe monitors configured via CLI/env spec (cached for multiprocess API servers)."""
+    if isinstance(layers, str):
+        parsed_layers = [int(x.strip()) for x in layers.split(",") if x.strip()]
+    elif layers is not None:
+        parsed_layers = [int(x) for x in layers]
+    else:
+        parsed_layers = []
+
+    if not checkpoint_or_spec:
+        return {"tapped_layers": parsed_layers, "monitors": []}
+
+    spec_key = (
+        ",".join(str(x) for x in checkpoint_or_spec)
+        if isinstance(checkpoint_or_spec, (list, tuple))
+        else str(checkpoint_or_spec)
+    )
+    cache_key = (spec_key, ",".join(str(i) for i in parsed_layers))
+    cached = _SPEC_DESCRIBE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    mon, ckpt_layers, _ = load_monitor(checkpoint_or_spec, device="cpu", method=method)
+    desc = describe_monitor(mon, tapped_layers=ckpt_layers or parsed_layers)
+    _SPEC_DESCRIBE_CACHE[cache_key] = desc
+    return desc
+
+
+def parse_xmonitor_request_spec(raw: Any) -> dict[str, Any]:
+    """Parse optional per-request `x_monitor` selection from an OpenAI request body.
+
+    Accepted forms:
+      - `None` / `True` -> enabled, all monitors, all probes
+      - `False` -> disabled (skip monitoring and omit `x_monitor` from response)
+      - `"dynamics"` or `["probes", "dynamics"]` -> run/return only those monitors
+      - `{"enabled": bool, "monitors": [...], "probes": [...]}` -> full control
+    """
+    if raw is None or raw is True:
+        return {"enabled": True, "monitors": None, "probes": None}
+    if raw is False:
+        return {"enabled": False, "monitors": [], "probes": []}
+    if isinstance(raw, str):
+        name = raw.strip()
+        return {"enabled": True, "monitors": [name] if name else [], "probes": None}
+    if isinstance(raw, (list, tuple)):
+        if not all(isinstance(x, str) for x in raw):
+            raise ValueError("x_monitor list must contain monitor name strings.")
+        return {"enabled": True, "monitors": [x.strip() for x in raw if x.strip()], "probes": None}
+    if isinstance(raw, dict):
+        enabled = bool(raw.get("enabled", True))
+        if not enabled:
+            return {"enabled": False, "monitors": [], "probes": []}
+        mons_raw = raw.get("monitors")
+        if mons_raw is None:
+            mons: list[str] | None = None
+        elif isinstance(mons_raw, str):
+            mons = [mons_raw.strip()] if mons_raw.strip() else []
+        elif isinstance(mons_raw, (list, tuple)) and all(isinstance(x, str) for x in mons_raw):
+            mons = [x.strip() for x in mons_raw if x.strip()]
+        else:
+            raise ValueError("x_monitor.monitors must be a string or list of monitor name strings.")
+
+        probes_raw = raw.get("probes")
+        if probes_raw is None:
+            probes: list[str] | None = None
+        elif isinstance(probes_raw, str):
+            probes = [probes_raw.strip()] if probes_raw.strip() else []
+        elif isinstance(probes_raw, (list, tuple)) and all(isinstance(x, str) for x in probes_raw):
+            probes = [x.strip() for x in probes_raw if x.strip()]
+        else:
+            raise ValueError("x_monitor.probes must be a string or list of probe name strings.")
+
+        return {"enabled": True, "monitors": mons, "probes": probes}
+
+    raise ValueError("Invalid x_monitor option: expected bool, monitor name/list, or object.")
+
+
+def filter_xmonitor_payload(
+    payload: dict[str, Any] | None,
+    spec: Any,
+    *,
+    known_monitors: Sequence[str] | None = None,
+) -> dict[str, Any] | None:
+    """Filter an `x_monitor` payload according to a per-request selection spec."""
+    parsed = spec if (isinstance(spec, dict) and "enabled" in spec and "monitors" in spec and "probes" in spec) else parse_xmonitor_request_spec(spec)
+    if not parsed["enabled"]:
+        return None
+    if payload is None:
+        return None
+
+    req_mons: list[str] | None = parsed["monitors"]
+    req_probes: list[str] | None = parsed["probes"]
+    if req_mons is None and req_probes is None:
+        return payload
+
+    out = dict(payload)
+    extra_warnings: list[str] = []
+
+    # 1. Monitor-level selection (for CompositeMonitor payloads with `monitors` dict)
+    raw_monitors = payload.get("monitors")
+    if req_mons is not None:
+        want_mons = set(req_mons)
+        if isinstance(raw_monitors, dict):
+            kept_monitors: dict[str, Any] = {}
+            for mname, mval in raw_monitors.items():
+                if mname in want_mons:
+                    kept_monitors[mname] = mval
+            known_set = set(known_monitors) if known_monitors is not None else set(raw_monitors.keys())
+            for req_m in req_mons:
+                if req_m not in kept_monitors and req_m not in known_set:
+                    extra_warnings.append(f"unknown_monitor:{req_m}")
+
+            # Rebuild top-level merged fields from ONLY kept monitors
+            merged_probes: dict[str, Any] = {}
+            merged_alerts: list[str] = []
+            merged_warnings: list[str] = []
+            abort_triggered = False
+            max_risk: float | None = None
+            any_ok = False
+            for mname, mp in kept_monitors.items():
+                if not isinstance(mp, dict):
+                    continue
+                if mp.get("status", "ok") == "ok":
+                    any_ok = True
+                if mp.get("abort_triggered"):
+                    abort_triggered = True
+                rp = mp.get("risk_prob")
+                if isinstance(rp, (int, float)):
+                    max_risk = float(rp) if max_risk is None else max(max_risk, float(rp))
+                cp = mp.get("probes")
+                if isinstance(cp, dict):
+                    for k, v in cp.items():
+                        key = k
+                        if key in merged_probes:
+                            key = f"{mname}:{k}"
+                            suffix = 2
+                            while key in merged_probes:
+                                key = f"{mname}:{k}_{suffix}"
+                                suffix += 1
+                        merged_probes[key] = v
+                for a in mp.get("alerts") or ():
+                    if a not in merged_alerts:
+                        merged_alerts.append(a)
+                for w in mp.get("warnings") or ():
+                    if w not in merged_warnings:
+                        merged_warnings.append(w)
+
+            out["monitors"] = kept_monitors
+            out["probes"] = merged_probes
+            out["alerts"] = merged_alerts
+            out["warnings"] = merged_warnings
+            out["abort_triggered"] = abort_triggered
+            out["risk_prob"] = round(max_risk, 6) if max_risk is not None else None
+            out["status"] = "ok" if any_ok else ("ok" if kept_monitors else "unavailable")
+            stats = dict(payload.get("capture_stats") or {})
+            stats["n_monitors"] = len(kept_monitors)
+            stats["n_probes"] = len(merged_probes)
+            out["capture_stats"] = stats
+        elif known_monitors is not None:
+            known_set = set(known_monitors)
+            if not (want_mons & known_set):
+                out["probes"] = {}
+                out["alerts"] = []
+                out["warnings"] = []
+                out["abort_triggered"] = False
+                out["risk_prob"] = None
+                out["status"] = "unavailable"
+                stats = dict(payload.get("capture_stats") or {})
+                stats["n_probes"] = 0
+                out["capture_stats"] = stats
+            for req_m in req_mons:
+                if req_m not in known_set:
+                    extra_warnings.append(f"unknown_monitor:{req_m}")
+
+    # 2. Probe-level selection
+    if req_probes is not None:
+        want_probes = set(req_probes)
+        probes_dict = out.get("probes")
+        if isinstance(probes_dict, dict):
+            kept_probes = {
+                k: v for k, v in probes_dict.items()
+                if k in want_probes or (":" in k and k.split(":", 1)[1] in want_probes)
+            }
+            out["probes"] = kept_probes
+            out["alerts"] = [k for k, v in kept_probes.items() if isinstance(v, dict) and v.get("alert")]
+            probe_warns = [k for k, v in kept_probes.items() if isinstance(v, dict) and v.get("warn")]
+            # Preserve any non-probe system warnings (e.g. prompt_state_missing)
+            existing_probes_all = set(probes_dict.keys())
+            non_probe_warns = [w for w in (out.get("warnings") or ()) if w not in existing_probes_all]
+            out["warnings"] = list(dict.fromkeys([*non_probe_warns, *probe_warns]))
+            probs = [
+                float(v["prob"])
+                for v in kept_probes.values()
+                if isinstance(v, dict) and isinstance(v.get("prob"), (int, float))
+            ]
+            out["risk_prob"] = round(max(probs), 6) if probs else None
+            if not out["alerts"]:
+                out["abort_triggered"] = False
+            stats = dict(out.get("capture_stats") or {})
+            stats["n_probes"] = len(kept_probes)
+            out["capture_stats"] = stats
+
+        # Also filter nested monitor probe dicts if present
+        if isinstance(out.get("monitors"), dict):
+            new_mons: dict[str, Any] = {}
+            for mname, mp in out["monitors"].items():
+                if isinstance(mp, dict) and isinstance(mp.get("probes"), dict):
+                    mp2 = dict(mp)
+                    cp = {k: v for k, v in mp["probes"].items() if k in want_probes}
+                    mp2["probes"] = cp
+                    mp2["alerts"] = [k for k, v in cp.items() if isinstance(v, dict) and v.get("alert")]
+                    mp2["warnings"] = [k for k, v in cp.items() if isinstance(v, dict) and v.get("warn")]
+                    cprobs = [float(v["prob"]) for v in cp.values() if isinstance(v, dict) and isinstance(v.get("prob"), (int, float))]
+                    mp2["risk_prob"] = round(max(cprobs), 6) if cprobs else None
+                    new_mons[mname] = mp2
+                else:
+                    new_mons[mname] = mp
+            out["monitors"] = new_mons
+
+    if extra_warnings:
+        cur_w = list(out.get("warnings") or [])
+        for w in extra_warnings:
+            if w not in cur_w:
+                cur_w.append(w)
+        out["warnings"] = cur_w
+
+    return out
