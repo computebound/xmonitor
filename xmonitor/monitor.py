@@ -133,15 +133,19 @@ class CompositeMonitor(StreamingMonitor):
         if not monitors:
             raise ValueError("CompositeMonitor requires at least one child monitor.")
 
-        # Deduplicate names cleanly
-        seen: dict[str, int] = {}
+        # Deduplicate names cleanly without colliding with already-assigned names
+        # (e.g. ["m", "m", "m_2"] -> ["m", "m_2", "m_2_2"], ["m_2", "m", "m"] -> ["m_2", "m", "m_3"])
+        used_names: set[str] = set()
         self._children: list[tuple[str, Any, list[int]]] = []
         union_layers: set[int] = set()
         for raw_name, mon, layers in monitors:
             base = str(raw_name or type(mon).__name__).strip() or "monitor"
-            cnt = seen.get(base, 0)
-            seen[base] = cnt + 1
-            name = base if cnt == 0 else f"{base}_{cnt + 1}"
+            name = base
+            suffix = 2
+            while name in used_names:
+                name = f"{base}_{suffix}"
+                suffix += 1
+            used_names.add(name)
             child_layers = [int(i) for i in (layers or getattr(mon, "tapped_layers", []) or [])]
             union_layers.update(child_layers)
             self._children.append((name, mon, child_layers))
@@ -255,7 +259,13 @@ class CompositeMonitor(StreamingMonitor):
             child_probes = p.get("probes")
             if isinstance(child_probes, dict):
                 for k, v in child_probes.items():
-                    key = k if k not in merged_probes else f"{name}:{k}"
+                    key = k
+                    if key in merged_probes:
+                        key = f"{name}:{k}"
+                        suffix = 2
+                        while key in merged_probes:
+                            key = f"{name}:{k}_{suffix}"
+                            suffix += 1
                     merged_probes[key] = v
             for a in p.get("alerts") or ():
                 if a not in merged_alerts:

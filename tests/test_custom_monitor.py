@@ -8,7 +8,7 @@ import pytest
 torch = pytest.importorskip("torch")
 import torch.nn as nn
 
-from xmonitor import StreamingMonitor, is_custom_monitor_spec, load_monitor, save_custom_monitor
+from xmonitor import CompositeMonitor, StreamingMonitor, is_custom_monitor_spec, load_monitor, save_custom_monitor
 
 
 class _TinyMLPMonitor(StreamingMonitor):
@@ -147,3 +147,25 @@ def test_composite_monitor_heterogeneous_layers_and_architectures(tmp_path: path
     assert abs(payload["monitors"]["early_mlp"]["score"] - ref_b) < 1e-6
     assert abs(payload["monitors"]["mid_mlp"]["score"] - ref_c) < 1e-6
     assert comp.decode_count(0) == 0
+
+
+def test_composite_monitor_deduplicates_colliding_aliases() -> None:
+    d = 8
+    m1 = _TinyMLPMonitor(tapped_layers=[0], d_model=d)
+    m2 = _TinyMLPMonitor(tapped_layers=[1], d_model=d)
+    m3 = _TinyMLPMonitor(tapped_layers=[2], d_model=d)
+
+    # ["m", "m", "m_2"] must NOT collapse into ["m", "m_2", "m_2"]
+    comp1 = CompositeMonitor([("m", m1, [0]), ("m", m2, [1]), ("m_2", m3, [2])])
+    names1 = [name for name, _mon, _layers in comp1._children]
+    assert len(set(names1)) == 3
+    assert names1 == ["m", "m_2", "m_2_2"]
+    assert len(comp1.monitors) == 3
+
+    # Reverse order ["m_2", "m", "m"] must also stay unique
+    comp2 = CompositeMonitor([("m_2", m1, [0]), ("m", m2, [1]), ("m", m3, [2])])
+    names2 = [name for name, _mon, _layers in comp2._children]
+    assert len(set(names2)) == 3
+    assert names2 == ["m_2", "m", "m_3"]
+    assert len(comp2.monitors) == 3
+
