@@ -82,3 +82,68 @@ def test_custom_monitor_save_reload_and_file_spec(tmp_path: pathlib.Path):
     p2 = loaded2.build_payload(10, session_id="s10", event_type="final", release=True)
     assert abs(p1["score"] - p2["score"]) < 1e-6
     assert loaded.decode_count(10) == 0
+
+
+def test_composite_monitor_heterogeneous_layers_and_architectures(tmp_path: pathlib.Path):
+    """Verify multiple independent monitors with DIFFERENT architectures and DIFFERENT layers
+    run together through one union layer capture and receive exact layer slices.
+    """
+    from xmonitor import CompositeMonitor, FusedLinearProbeBank, MultiProbeBank, ProbeSpec
+
+    torch.manual_seed(7)
+    d = 8
+    # Monitor A: MultiProbeBank tapping layers [1, 3]
+    specs = [ProbeSpec(name="bank_probe", pooling="mean", tau_alert=0.5)]
+    lin = FusedLinearProbeBank(specs, torch.randn(2, d, 1) * 0.2, torch.zeros(1))
+    bank = MultiProbeBank(tapped_layers=[1, 3], linear_bank=lin, device="cpu")
+    bank_path = tmp_path / "bank_1_3.pt"
+    torch.save(bank.to_checkpoint(), bank_path)
+
+    # Monitor B: custom MLP tapping layers [0, 2]
+    mlp_b = _TinyMLPMonitor(tapped_layers=[0, 2], d_model=d)
+    mlp_b_path = tmp_path / "mlp_0_2.pt"
+    save_custom_monitor(
+        mlp_b_path,
+        monitor_class=f"{pathlib.Path(__file__).resolve()}:_TinyMLPMonitor",
+        tapped_layers=[0, 2],
+        d_model=d,
+        state_dict=mlp_b.net.state_dict(),
+    )
+
+    # Monitor C: custom MLP tapping single layer [2]
+    mlp_c = _TinyMLPMonitor(tapped_layers=[2], d_model=d)
+    mlp_c_path = tmp_path / "mlp_2.pt"
+    save_custom_monitor(
+        mlp_c_path,
+        monitor_class=f"{pathlib.Path(__file__).resolve()}:_TinyMLPMonitor",
+        tapped_layers=[2],
+        d_model=d,
+        state_dict=mlp_c.net.state_dict(),
+    )
+
+    # Load all three together via aliased comma-separated spec!
+    spec = f"safety={bank_path},early_mlp={mlp_b_path},mid_mlp={mlp_c_path}"
+    comp, union_layers, mname = load_monitor(spec, device="cpu")
+    assert isinstance(comp, CompositeMonitor)
+    assert union_layers == [0, 1, 2, 3]
+    assert mname == "composite(3)"
+
+    # Feed union tensor [B=1, L_union=4, d=8] where each layer has distinct identifiable values
+    h_union = torch.randn(1, 4, d)
+    comp.on_prefill_step([0], [2], torch.zeros(2, 4, d))
+    comp.on_decode_step([0], h_union)
+
+    # Reference individual forward passes on each monitor's OWN exact layers
+    mlp_b.on_decode_step([0], h_union[:, [0, 2], :])
+    mlp_c.on_decode_step([0], h_union[:, [2], :])
+    ref_b = mlp_b.build_payload(0, release=True)["score"]
+    ref_c = mlp_c.build_payload(0, release=True)["score"]
+
+    payload = comp.build_payload(0, session_id="multi-1", event_type="final", release=True)
+    assert payload["capture_stats"]["n_monitors"] == 3
+    assert payload["capture_stats"]["tapped_layers"] == [0, 1, 2, 3]
+    assert set(payload["monitors"].keys()) == {"safety", "early_mlp", "mid_mlp"}
+    assert "bank_probe" in payload["probes"]
+    assert abs(payload["monitors"]["early_mlp"]["score"] - ref_b) < 1e-6
+    assert abs(payload["monitors"]["mid_mlp"]["score"] - ref_c) < 1e-6
+    assert comp.decode_count(0) == 0

@@ -1,8 +1,13 @@
-"""Public `StreamingMonitor` interface and unified loader for custom PyTorch monitors.
+"""Public `StreamingMonitor` interface, `CompositeMonitor`, and unified `load_monitor` loader.
 
 Implement `StreamingMonitor` to plug any custom PyTorch architecture (MLP, GRU,
 SAE, causal transformer, router, etc.) directly into `xmonitor-sglang`,
 `xmonitor-vllm`, and `xmonitor-llamacpp` without touching engine internals.
+
+Use `CompositeMonitor` (automatically constructed when passing multiple specs to
+`load_monitor` or repeating `--xmonitor-checkpoint`) to run any number of
+independent monitors with different architectures and different layer subsets
+simultaneously — each tapped layer is copied once from the engine.
 """
 
 from __future__ import annotations
@@ -10,6 +15,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import sys
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Sequence
@@ -22,7 +28,7 @@ CUSTOM_MONITOR_FORMAT = "xmonitor_custom_monitor"
 
 
 class StreamingMonitor(ABC):
-    """Minimal 5-method contract called by SGLang, vLLM, and llama.cpp runtimes.
+    """Minimal contract called by SGLang, vLLM, and llama.cpp runtimes.
 
     Subclasses receive post-layer residual activations (`h_post = hidden_states + residual`)
     at `tapped_layers` on every prefill and decode step, and return any JSON-serializable
@@ -98,6 +104,199 @@ class StreamingMonitor(ABC):
         )
 
 
+def _infer_monitor_d_model(mon: Any) -> int | None:
+    if getattr(mon, "d_model", None):
+        return int(mon.d_model)
+    lb = getattr(mon, "linear_bank", None)
+    if lb is not None and getattr(lb, "d_model", None):
+        return int(lb.d_model)
+    ab = getattr(mon, "anchor_bank", None)
+    if ab is not None and getattr(ab, "d_model", None):
+        return int(ab.d_model)
+    ap = getattr(mon, "attn_probes", None)
+    if ap:
+        first_mod = next(iter(ap.values()))[1]
+        n_l = max(1, len(getattr(mon, "tapped_layers", []) or [1]))
+        return int(first_mod.in_dim) // n_l
+    return None
+
+
+class CompositeMonitor(StreamingMonitor):
+    """Run any number of heterogeneous monitors (different architectures & layers) simultaneously.
+
+    Computes the sorted union of all child `tapped_layers` so the serving engine copies each
+    unique layer only once per forward step, then slices `h_stacked[:, child_idx, :]` for each
+    child monitor and merges their outputs.
+    """
+
+    def __init__(self, monitors: Sequence[tuple[str, Any, list[int]]]) -> None:
+        if not monitors:
+            raise ValueError("CompositeMonitor requires at least one child monitor.")
+
+        # Deduplicate names cleanly
+        seen: dict[str, int] = {}
+        self._children: list[tuple[str, Any, list[int]]] = []
+        union_layers: set[int] = set()
+        for raw_name, mon, layers in monitors:
+            base = str(raw_name or type(mon).__name__).strip() or "monitor"
+            cnt = seen.get(base, 0)
+            seen[base] = cnt + 1
+            name = base if cnt == 0 else f"{base}_{cnt + 1}"
+            child_layers = [int(i) for i in (layers or getattr(mon, "tapped_layers", []) or [])]
+            union_layers.update(child_layers)
+            self._children.append((name, mon, child_layers))
+
+        self.tapped_layers: list[int] = sorted(union_layers)
+        layer_to_pos = {l: i for i, l in enumerate(self.tapped_layers)}
+
+        # Precompute integer slice indices into the union tensor [..., L_union, d]
+        self._child_slices: list[list[int] | None] = []
+        for _name, _mon, child_layers in self._children:
+            if not child_layers:
+                # Monitor with no explicit layers receives all union layers
+                self._child_slices.append(None)
+            elif child_layers == self.tapped_layers:
+                self._child_slices.append(None)
+            else:
+                self._child_slices.append([layer_to_pos[l] for l in child_layers])
+
+        inferred_d = None
+        for _name, mon, _layers in self._children:
+            inferred_d = _infer_monitor_d_model(mon)
+            if inferred_d is not None:
+                break
+        self.d_model: int | None = inferred_d
+
+    @property
+    def monitors(self) -> dict[str, Any]:
+        return {name: mon for name, mon, _ in self._children}
+
+    @property
+    def total_probes(self) -> int:
+        return sum(int(getattr(mon, "total_probes", 1)) for _name, mon, _ in self._children)
+
+    def _slice_h(self, h_stacked: torch.Tensor, idx: list[int] | None) -> torch.Tensor:
+        if idx is None:
+            return h_stacked
+        return h_stacked[:, idx, :]
+
+    def on_prefill_step(
+        self,
+        slot_ids: Sequence[int],
+        seq_lens: Sequence[int],
+        h_stacked: torch.Tensor,
+        *,
+        prefix_lens: Sequence[int] | None = None,
+        origin_input_ids_list: Sequence[Sequence[int] | None] | None = None,
+    ) -> None:
+        for (_name, mon, _layers), idx in zip(self._children, self._child_slices):
+            fn = getattr(mon, "on_prefill_step", None)
+            if callable(fn):
+                fn(
+                    slot_ids,
+                    seq_lens,
+                    self._slice_h(h_stacked, idx),
+                    prefix_lens=prefix_lens,
+                    origin_input_ids_list=origin_input_ids_list,
+                )
+
+    def on_decode_step(self, slot_ids: Sequence[int], h_stacked: torch.Tensor) -> None:
+        for (_name, mon, _layers), idx in zip(self._children, self._child_slices):
+            mon.on_decode_step(slot_ids, self._slice_h(h_stacked, idx))
+
+    def decode_count(self, slot_id: int) -> int:
+        best = 0
+        for _name, mon, _layers in self._children:
+            fn = getattr(mon, "decode_count", None)
+            if callable(fn):
+                best = max(best, int(fn(slot_id)))
+        return best
+
+    def build_payload(
+        self,
+        slot_id: int,
+        *,
+        session_id: str = "",
+        event_type: str = "final",
+        release: bool = True,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        merged_probes: dict[str, Any] = {}
+        merged_alerts: list[str] = []
+        merged_warnings: list[str] = []
+        per_monitor: dict[str, Any] = {}
+        abort_triggered = False
+        max_risk: float | None = None
+        max_tok = 0
+        any_ok = False
+
+        for name, mon, _layers in self._children:
+            p = mon.build_payload(
+                slot_id,
+                session_id=session_id,
+                event_type=event_type,
+                release=release,
+                **kwargs,
+            )
+            if not isinstance(p, dict):
+                per_monitor[name] = p
+                continue
+            per_monitor[name] = p
+            if p.get("status", "ok") == "ok":
+                any_ok = True
+            max_tok = max(max_tok, int(p.get("token_index") or 0))
+            if p.get("abort_triggered"):
+                abort_triggered = True
+            rp = p.get("risk_prob")
+            if isinstance(rp, (int, float)):
+                max_risk = float(rp) if max_risk is None else max(max_risk, float(rp))
+
+            child_probes = p.get("probes")
+            if isinstance(child_probes, dict):
+                for k, v in child_probes.items():
+                    key = k if k not in merged_probes else f"{name}:{k}"
+                    merged_probes[key] = v
+            for a in p.get("alerts") or ():
+                if a not in merged_alerts:
+                    merged_alerts.append(a)
+            for w in p.get("warnings") or ():
+                if w not in merged_warnings:
+                    merged_warnings.append(w)
+
+        readout_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return {
+            "session_id": session_id,
+            "event_type": event_type,
+            "status": "ok" if any_ok else "unavailable",
+            "token_index": max_tok,
+            "risk_prob": round(max_risk, 6) if max_risk is not None else None,
+            "alerts": merged_alerts,
+            "warnings": merged_warnings,
+            "abort_triggered": abort_triggered,
+            "probes": merged_probes,
+            "monitors": per_monitor,
+            "capture_stats": {
+                "n_monitors": len(self._children),
+                "n_probes": len(merged_probes) or self.total_probes,
+                "tapped_layers": self.tapped_layers,
+                "decode_tokens": max_tok,
+                "readout_ms": readout_ms,
+                **kwargs,
+            },
+        }
+
+    def release_slot(self, slot_id: int) -> None:
+        for _name, mon, _layers in self._children:
+            mon.release_slot(slot_id)
+
+    def clear_prefix_caches(self) -> None:
+        for _name, mon, _layers in self._children:
+            fn = getattr(mon, "clear_prefix_caches", None)
+            if callable(fn):
+                fn()
+
+
 def _import_symbol(spec: str) -> Any:
     """Import `module.path:Attr` or `/path/to/file.py:Attr`."""
     if ":" not in spec:
@@ -157,40 +356,64 @@ def save_custom_monitor(
     return out
 
 
-def is_custom_monitor_spec(spec: str | Path | None) -> bool:
-    """Return True if `spec` is a `module:Class` or `file.py:Class[@weights.pt]` string."""
-    if spec is None or isinstance(spec, Path):
-        return False
-    s = str(spec).strip()
-    if ":" not in s:
-        return False
-    # Guard against Windows drive letters like C:\foo.pt
-    if len(s) >= 2 and s[1] == ":" and s[0].isalpha() and (":" not in s[2:]):
-        return False
-    return True
+def parse_monitor_specs(spec_or_list: str | Path | Sequence[str | Path] | None) -> list[tuple[str | None, str]]:
+    """Parse one or more monitor specs (comma/semicolon-separated or list), supporting optional `name=spec`."""
+    if spec_or_list is None:
+        return []
+    raw_items: list[str] = []
+    if isinstance(spec_or_list, (str, Path)):
+        s = str(spec_or_list).strip()
+        if not s:
+            return []
+        for part in s.replace(";", ",").split(","):
+            p = part.strip()
+            if p:
+                raw_items.append(p)
+    else:
+        for entry in spec_or_list:
+            for part in str(entry).replace(";", ",").split(","):
+                p = part.strip()
+                if p:
+                    raw_items.append(p)
+
+    parsed: list[tuple[str | None, str]] = []
+    for item in raw_items:
+        # Optional alias: `persona=./my_persona.pt` (only when `=` comes before any `/` or `:`)
+        eq_idx = item.find("=")
+        if eq_idx > 0:
+            prefix = item[:eq_idx]
+            if "/" not in prefix and "\\" not in prefix and ":" not in prefix:
+                parsed.append((prefix.strip(), item[eq_idx + 1 :].strip()))
+                continue
+        parsed.append((None, item))
+    return parsed
 
 
-def load_monitor(
-    checkpoint_or_spec: str | Path,
+def is_custom_monitor_spec(spec: str | Path | Sequence[str | Path] | None) -> bool:
+    """Return True if `spec` is a `module:Class` / `file.py:Class` string OR a multi-monitor spec."""
+    items = parse_monitor_specs(spec)
+    if len(items) > 1:
+        return True
+    if len(items) == 1:
+        alias, s = items[0]
+        if alias is not None:
+            return True
+        if ":" not in s:
+            return False
+        if len(s) >= 2 and s[1] == ":" and s[0].isalpha() and (":" not in s[2:]):
+            return False
+        return True
+    return False
+
+
+def _load_single_monitor(
+    raw: str,
     *,
     device: str | torch.device = "cpu",
     method: str = "auto",
     abort_probe: str | None = None,
-) -> tuple[Any, list[int], str]:
-    """Load any monitor into a serving engine.
-
-    Accepts:
-      1. `'pkg.mod:MyMonitor'` or `'./my_monitor.py:MyMonitor'`
-      2. `'pkg.mod:MyMonitor@./weights.pt'` or `'./my_monitor.py:MyMonitor@./weights.pt'`
-      3. Self-describing `.pt` checkpoint saved with `save_custom_monitor(...)`
-      4. `xmonitor_v2_multi_probe_bank` `.pt` pack (from `xmonitor-train`)
-      5. Legacy v0.1 linear/DoM `.pt` checkpoint
-
-    Returns:
-        `(monitor, tapped_layers, method_name)`
-    """
-    raw = str(checkpoint_or_spec).strip()
-
+) -> tuple[Any, list[int], str, str]:
+    """Load one monitor and return `(monitor, tapped_layers, method_name, default_alias)`."""
     if is_custom_monitor_spec(raw):
         if "@" in raw:
             cls_spec, weights_path = raw.split("@", 1)
@@ -203,14 +426,16 @@ def load_monitor(
                 mon = cls_or_fn.from_checkpoint(ckpt, device=device)
             else:
                 mon = cls_or_fn(ckpt, device=device)
+            alias = wp.stem
         else:
             cls_or_fn = _import_symbol(raw)
             try:
                 mon = cls_or_fn(device=device)
             except TypeError:
                 mon = cls_or_fn()
+            alias = type(mon).__name__
         layers = [int(i) for i in getattr(mon, "tapped_layers", [])]
-        return mon, layers, f"custom:{type(mon).__name__}"
+        return mon, layers, f"custom:{type(mon).__name__}", alias
 
     ckpt_p = Path(raw).expanduser()
     if not ckpt_p.exists():
@@ -228,14 +453,54 @@ def load_monitor(
         else:
             mon = cls_or_fn(ckpt, device=device)
         layers = [int(i) for i in (getattr(mon, "tapped_layers", None) or ckpt.get("tapped_layers", []))]
-        return mon, layers, f"custom:{type(mon).__name__}"
+        return mon, layers, f"custom:{type(mon).__name__}", ckpt_p.stem
 
     if fmt == "xmonitor_v2_multi_probe_bank":
         bank = MultiProbeBank.from_checkpoint(ckpt, device=device, abort_probe=abort_probe)
         layers = [int(i) for i in ckpt.get("tapped_layers", [])]
-        return bank, layers, "xmonitor_v2_multi_probe_bank"
+        return bank, layers, "xmonitor_v2_multi_probe_bank", ckpt_p.stem
 
     bank, layers, method_name = convert_legacy_checkpoint_to_bank(
         ckpt, method=method, device=device, abort_probe=abort_probe
     )
-    return bank, layers, method_name
+    return bank, layers, method_name, ckpt_p.stem
+
+
+def load_monitor(
+    checkpoint_or_spec: str | Path | Sequence[str | Path],
+    *,
+    device: str | torch.device = "cpu",
+    method: str = "auto",
+    abort_probe: str | None = None,
+) -> tuple[Any, list[int], str]:
+    """Load one or many heterogeneous monitors into a serving engine.
+
+    Accepts a single spec, a comma/semicolon-separated string of specs, or a list of specs
+    (each optionally prefixed with `alias=`):
+      - `'./bank_34.pt'`
+      - `'./my_monitor.py:MyMonitor@./weights.pt'`
+      - `'./bank_34.pt,persona=./persona.pt,gru=./gru.py:MyGRU@./gru.pt'`
+
+    When multiple specs are given, returns a `CompositeMonitor` whose `tapped_layers` is the
+    sorted union of all child monitors' layers (each unique layer is captured once).
+    """
+    specs = parse_monitor_specs(checkpoint_or_spec)
+    if not specs:
+        raise ValueError("No monitor checkpoint or spec provided.")
+
+    if len(specs) == 1:
+        _alias, raw = specs[0]
+        mon, layers, mname, _default_alias = _load_single_monitor(
+            raw, device=device, method=method, abort_probe=abort_probe
+        )
+        return mon, layers, mname
+
+    loaded_children: list[tuple[str, Any, list[int]]] = []
+    for alias, raw in specs:
+        mon, layers, _mname, default_alias = _load_single_monitor(
+            raw, device=device, method=method, abort_probe=abort_probe
+        )
+        loaded_children.append((alias or default_alias, mon, layers))
+
+    comp = CompositeMonitor(loaded_children)
+    return comp, comp.tapped_layers, f"composite({len(loaded_children)})"

@@ -12,7 +12,7 @@ pip install git+https://github.com/computebound/xmonitor.git
 
 ## Components
 
-- `xmonitor/monitor.py`: `StreamingMonitor` base class, `save_custom_monitor`, and `load_monitor`. Subclass `StreamingMonitor` (`on_prefill_step`, `on_decode_step`, `build_payload`, `release_slot`) to run any PyTorch `nn.Module` live inside vLLM, SGLang, or llama.cpp.
+- `xmonitor/monitor.py`: `StreamingMonitor`, `CompositeMonitor`, `save_custom_monitor`, and `load_monitor`. Run any number of independent PyTorch models with different architectures and different layer subsets simultaneously — `CompositeMonitor` computes the union of tapped layers, copies each layer once, and slices each monitor's exact layers into it.
 - `xmonitor/streaming_bank.py`: fused multi-probe bank (`FusedLinearProbeBank`, `AnchorRelativeProbeBank`, `ExpDecayStreamingAttentionProbe`) and prefix-cache LRU state.
 
 ## Usage
