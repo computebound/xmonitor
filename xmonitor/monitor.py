@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import inspect
 import sys
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Sequence
 
+import numpy as np
 import torch
 
 from .streaming_bank import MultiProbeBank, convert_legacy_checkpoint_to_bank
@@ -172,6 +174,17 @@ class CompositeMonitor(StreamingMonitor):
         self.d_model: int | None = inferred_d
         # Optional per-slot monitor allowlist (None = run all children)
         self._slot_active_monitors: dict[int, set[str]] = {}
+        self._child_accepts_logits: list[bool] = []
+        for _name, mon, _layers in self._children:
+            accepts = False
+            try:
+                sig = inspect.signature(mon.on_decode_step)
+                accepts = "logit_feats" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts = False
+            self._child_accepts_logits.append(accepts)
 
     def set_slot_monitors(self, slot_id: int, monitor_names: Sequence[str] | None) -> None:
         """Restrict which child monitors execute for `slot_id` (`None` = all)."""
@@ -258,11 +271,21 @@ class CompositeMonitor(StreamingMonitor):
                 origin_input_ids_list=sub_oids,
             )
 
-    def on_decode_step(self, slot_ids: Sequence[int], h_stacked: torch.Tensor) -> None:
+    def on_decode_step(
+        self,
+        slot_ids: Sequence[int],
+        h_stacked: torch.Tensor,
+        *,
+        logit_feats: torch.Tensor | None = None,
+    ) -> None:
         restricted = self._slot_active_monitors
-        for (name, mon, _layers), idx in zip(self._children, self._child_slices):
+        for (name, mon, _layers), idx, acc_log in zip(self._children, self._child_slices, self._child_accepts_logits):
             if not restricted:
-                mon.on_decode_step(slot_ids, self._slice_h(h_stacked, idx))
+                h_child = self._slice_h(h_stacked, idx)
+                if acc_log and logit_feats is not None:
+                    mon.on_decode_step(slot_ids, h_child, logit_feats=logit_feats)
+                else:
+                    mon.on_decode_step(slot_ids, h_child)
                 continue
             active_pos = [
                 i for i, sid in enumerate(slot_ids)
@@ -272,9 +295,16 @@ class CompositeMonitor(StreamingMonitor):
                 continue
             h_child = self._slice_h(h_stacked, idx)
             if len(active_pos) == len(slot_ids):
-                mon.on_decode_step(slot_ids, h_child)
+                if acc_log and logit_feats is not None:
+                    mon.on_decode_step(slot_ids, h_child, logit_feats=logit_feats)
+                else:
+                    mon.on_decode_step(slot_ids, h_child)
             else:
-                mon.on_decode_step([slot_ids[i] for i in active_pos], h_child[active_pos])
+                sub_sids = [slot_ids[i] for i in active_pos]
+                if acc_log and logit_feats is not None:
+                    mon.on_decode_step(sub_sids, h_child[active_pos], logit_feats=logit_feats[active_pos])
+                else:
+                    mon.on_decode_step(sub_sids, h_child[active_pos])
 
     def decode_count(self, slot_id: int) -> int:
         best = 0
@@ -873,4 +903,72 @@ def filter_xmonitor_payload(
                 cur_w.append(w)
         out["warnings"] = cur_w
 
+    return out
+
+
+def parse_xsteer_request_spec(spec: Any, *, max_abs_alpha: float = 10.0) -> dict[str, float]:
+    """Parse optional per-request `x_steer` dict mapping monitor/concept name -> steering strength `alpha`."""
+    if spec is None or spec is False:
+        return {}
+    if not isinstance(spec, dict):
+        raise ValueError("`x_steer` must be a JSON object mapping monitor name to numeric alpha (e.g. {'sycophancy': -1.5}).")
+    out: dict[str, float] = {}
+    for k, v in spec.items():
+        name = str(k).strip()
+        if not name:
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"`x_steer[{name!r}]` must be a finite number, got {type(v).__name__}")
+        val = float(v)
+        if not (-float(max_abs_alpha) <= val <= float(max_abs_alpha)):
+            raise ValueError(f"`x_steer[{name!r}]={val}` out of safe range [-{max_abs_alpha}, {max_abs_alpha}]")
+        if abs(val) > 1e-8:
+            out[name] = val
+    return out
+
+
+def extract_steering_vectors(monitor: Any) -> dict[str, dict[int, np.ndarray]]:
+    """Extract `{monitor_name: {layer_idx: unit_vector_f32}}` from a single or `CompositeMonitor`.
+
+    Checks `mon.steer_vectors` first (explicit causal mean-difference directions stored on the
+    monitor or loaded from checkpoint metadata), then falls back to per-layer normalized rows of
+    `mon.weight` (`[L, d]`) for linear streaming monitors.
+    """
+    items: list[tuple[str, Any, list[int]]]
+    if isinstance(monitor, CompositeMonitor):
+        items = list(monitor._children)
+    elif monitor is not None:
+        mname = str(getattr(monitor, "name", type(monitor).__name__))
+        items = [(mname, monitor, [int(l) for l in getattr(monitor, "tapped_layers", [])])]
+    else:
+        return {}
+
+    out: dict[str, dict[int, np.ndarray]] = {}
+    for name, mon, layers in items:
+        sv_attr = getattr(mon, "steer_vectors", None)
+        if isinstance(sv_attr, dict) and sv_attr:
+            per_l: dict[int, np.ndarray] = {}
+            for lk, vec in sv_attr.items():
+                arr = vec.detach().cpu().float().numpy() if isinstance(vec, torch.Tensor) else np.asarray(vec, dtype=np.float32)
+                arr = arr.reshape(-1)
+                nrm = float(np.linalg.norm(arr))
+                if nrm > 1e-8 and np.isfinite(nrm):
+                    # Preserve calibrated CAA magnitude (mu_pos - mu_neg) so alpha=+-1.0 is natural across models
+                    per_l[int(lk)] = arr.astype(np.float32)
+            if per_l:
+                out[name] = per_l
+                continue
+
+        # Fallback: unit-normalized per-layer linear weight vectors (e.g. LinearStreamingMonitor)
+        w_attr = getattr(mon, "weight", None)
+        if isinstance(w_attr, torch.Tensor) and w_attr.ndim == 2 and len(layers) == w_attr.shape[0]:
+            w_np = w_attr.detach().cpu().float().numpy()
+            per_l = {}
+            for li, layer_id in enumerate(layers):
+                v = w_np[li]
+                nrm = float(np.linalg.norm(v))
+                if nrm > 1e-8:
+                    per_l[int(layer_id)] = (v / nrm).astype(np.float32)
+            if per_l:
+                out[name] = per_l
     return out
