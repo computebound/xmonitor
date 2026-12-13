@@ -2,7 +2,7 @@
 
 Runtime interface and fused streaming scorer for reading intermediate hidden states from a running LLM.
 
-Works with SGLang, vLLM V1, and llama.cpp without modifying the engine (~0.5 ms readout, ~1–4% overhead on 27B with 34 classifiers active). No training dependencies.
+Works with vLLM V1, SGLang, and `llama.cpp` without modifying engine source files (`2%–3%` throughput overhead at `c=8` on `Qwen3.8-27B` with 32–128 probes active).
 
 ## Install
 
@@ -12,12 +12,12 @@ pip install git+https://github.com/computebound/xmonitor.git
 
 ## Components
 
-- `xmonitor/monitor.py`: `StreamingMonitor`, `CompositeMonitor`, `save_custom_monitor`, and `load_monitor`. Run any number of independent PyTorch models with different architectures and different layer subsets simultaneously — `CompositeMonitor` computes the union of tapped layers, copies each layer once, and slices each monitor's exact layers into it.
+- `xmonitor/monitor.py`: `StreamingMonitor`, `CompositeMonitor`, `save_custom_monitor`, and `load_monitor`. Run multiple independent PyTorch models across different layer subsets simultaneously. `CompositeMonitor` computes the union of tapped layers, copies each layer once, and slices each monitor's layers into it.
 - `xmonitor/streaming_bank.py`: fused multi-probe bank (`FusedLinearProbeBank`, `AnchorRelativeProbeBank`, `ExpDecayStreamingAttentionProbe`) and prefix-cache LRU state.
 
 ## Usage
 
-Load any checkpoint or custom `StreamingMonitor` class:
+Load a checkpoint or custom `StreamingMonitor` class:
 
 ```python
 from xmonitor import load_monitor
@@ -27,16 +27,15 @@ monitor, tapped_layers, name = load_monitor("./my_monitor.pt", device="cuda:0")
 monitor, tapped_layers, name = load_monitor("./my_model.py:MyMonitor@./weights.pt", device="cuda:0")
 ```
 
-To train your own architectures from scratch (or use built-in extractors, controls, and probes), start in **[xmonitor-train](https://github.com/computebound/xmonitor-train)** ([TUTORIAL.md](https://github.com/computebound/xmonitor-train/blob/main/TUTORIAL.md)).
-
 ## Related repos
 
-- [xmonitor-train](https://github.com/computebound/xmonitor-train): training toolkit, custom PyTorch tutorial, extractors, controls, and built-in probes
-- [xmonitor-sglang](https://github.com/computebound/xmonitor-sglang): SGLang plugin
 - [xmonitor-vllm](https://github.com/computebound/xmonitor-vllm): vLLM V1 plugin
-- [xmonitor-llamacpp](https://github.com/computebound/xmonitor-llamacpp): llama.cpp runtime (`cb_eval`)
-- [xmonitor-guard](https://github.com/computebound/xmonitor-guard): streaming HTTP proxy + OpenCode / Pi plugins
-- [xmonitor-blog](https://github.com/computebound/xmonitor-blog): technical writeups
+- [xmonitor-sglang](https://github.com/computebound/xmonitor-sglang): SGLang plugin
+- [xmonitor-llamacpp](https://github.com/computebound/xmonitor-llamacpp): `llama.cpp` runtime (`cb_eval`)
+- [xmonitor-guard](https://github.com/computebound/xmonitor-guard): streaming HTTP proxy and OpenCode / Pi plugins
+- [xmonitor-bench](https://github.com/computebound/xmonitor-bench): sustained-load latency, concurrency, and consistency benchmarks
+
+Overview and benchmark writeups: [computebound.ai](https://computebound.ai).
 
 ## Tests
 
